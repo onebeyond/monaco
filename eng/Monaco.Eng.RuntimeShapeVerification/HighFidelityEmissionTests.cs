@@ -13,8 +13,7 @@ using Xunit;
 namespace Monaco.Eng.RuntimeShapeVerification;
 
 [ExcludeFromCodeCoverage]
-[Collection("RuntimeShapeVerification")]
-public sealed class HighFidelityEmissionTests
+public sealed class HighFidelityEmissionTests : IClassFixture<RuntimeSuiteLease>
 {
 	private const string EnforcementSentence =
 		"A consumer-owned Collector or compatible downstream pipeline is the enforcement point for filtering, redaction, sanitization, identity treatment, hashing, transformation, sampling policy, cardinality controls, routing, transport, storage, access, retention, and alerting.";
@@ -59,10 +58,10 @@ public sealed class HighFidelityEmissionTests
 	private readonly ShapeHiveFixture _shapes;
 	private readonly InfrastructureFixture _infra;
 
-	public HighFidelityEmissionTests(ShapeHiveFixture shapes, InfrastructureFixture infra)
+	public HighFidelityEmissionTests(RuntimeSuiteLease lease)
 	{
-		_shapes = shapes;
-		_infra = infra;
+		_shapes = lease.Shapes;
+		_infra = lease.Infrastructure;
 	}
 
 	public static IEnumerable<object[]> Rows()
@@ -89,6 +88,7 @@ public sealed class HighFidelityEmissionTests
 
 		OtlpSignalReceiver? receiver = null;
 		ShapeHostSet? hosts = null;
+		var shapePermit = await ShapeHostSet.EnterShapeAsync(shape.Shape);
 		try
 		{
 			_infra.EnsureDocker();
@@ -102,7 +102,9 @@ public sealed class HighFidelityEmissionTests
 												  sql,
 												  DestinationMode.ReceiverAvailable,
 												  productionReceiver: null,
-												  armRetry);
+												  armRetry,
+												  developmentReceiverUrl: receiver.GrpcEndpoint,
+												  shapePermit: shapePermit);
 			var token = await DriveAsync(shape, hosts, sql, receiver);
 			await receiver.WaitUntilAsync(() => SignalsReady(receiver, shape, http, dependency, messaging, applicationLog),
 										  attempts: RuntimeWorkloads.SignalWaitAttempts,
@@ -111,10 +113,23 @@ public sealed class HighFidelityEmissionTests
 		}
 		finally
 		{
-			if (hosts is not null)
-				await hosts.DisposeAsync();
-			if (receiver is not null)
-				await receiver.DisposeAsync();
+			try
+			{
+				if (hosts is not null)
+					await hosts.DisposeAsync();
+			}
+			finally
+			{
+				try
+				{
+					await shapePermit.DisposeAsync();
+				}
+				finally
+				{
+					if (receiver is not null)
+						await receiver.DisposeAsync();
+				}
+			}
 		}
 	}
 

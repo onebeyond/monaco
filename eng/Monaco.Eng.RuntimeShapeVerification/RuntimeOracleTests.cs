@@ -8,19 +8,18 @@ using Xunit;
 namespace Monaco.Eng.RuntimeShapeVerification;
 
 [ExcludeFromCodeCoverage]
-[Collection("RuntimeShapeVerification")]
 [Trait("Runtime Shape Verification", "RUNTIME-ORACLE-v1")]
-public sealed class RuntimeOracleTests
+public sealed class RuntimeOracleTests : IClassFixture<RuntimeSuiteLease>
 {
 	private static readonly SemaphoreSlim Gate = new(1, 1);
 
 	private readonly ShapeHiveFixture _shapes;
 	private readonly InfrastructureFixture _infra;
 
-	public RuntimeOracleTests(ShapeHiveFixture shapes, InfrastructureFixture infra)
+	public RuntimeOracleTests(RuntimeSuiteLease lease)
 	{
-		_shapes = shapes;
-		_infra = infra;
+		_shapes = lease.Shapes;
+		_infra = lease.Infrastructure;
 	}
 
 	[Fact(DisplayName = "R1-DA Full API and Worker, receiver available")]
@@ -129,9 +128,6 @@ public sealed class RuntimeOracleTests
 		OtlpSignalReceiver? receiver = null;
 		try
 		{
-			if (mode == DestinationMode.ReceiverUnavailable)
-				await OtlpSignalReceiver.EnsureDevelopmentPortFreeAsync();
-
 			receiver = mode switch
 					   {
 						   DestinationMode.ReceiverAvailable => await OtlpSignalReceiver.StartDevelopmentAsync(),

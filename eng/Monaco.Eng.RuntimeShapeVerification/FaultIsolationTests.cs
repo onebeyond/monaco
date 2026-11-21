@@ -15,9 +15,8 @@ using Xunit.Sdk;
 namespace Monaco.Eng.RuntimeShapeVerification;
 
 [ExcludeFromCodeCoverage]
-[Collection("RuntimeShapeVerification")]
 [Trait("Runtime Shape Verification", "FAULT-ISOLATION")]
-public sealed class FaultIsolationTests
+public sealed class FaultIsolationTests : IClassFixture<RuntimeSuiteLease>
 {
 	private static readonly string[] Protocols =
 	[
@@ -35,10 +34,10 @@ public sealed class FaultIsolationTests
 	private readonly ShapeHiveFixture _shapes;
 	private readonly InfrastructureFixture _infra;
 
-	public FaultIsolationTests(ShapeHiveFixture shapes, InfrastructureFixture infra)
+	public FaultIsolationTests(RuntimeSuiteLease lease)
 	{
-		_shapes = shapes;
-		_infra = infra;
+		_shapes = lease.Shapes;
+		_infra = lease.Infrastructure;
 	}
 
 	public static IEnumerable<object[]> Rows()
@@ -60,6 +59,7 @@ public sealed class FaultIsolationTests
 		OtlpSignalReceiver? collector = null;
 		FaultOtlpProcess? fault = null;
 		ShapeHostSet? hosts = null;
+		ShapeOccupancy.Permit? shapePermit = null;
 		var measured = false;
 		var healthyRss = 0L;
 		var additionalOutageRss = 0L;
@@ -78,6 +78,7 @@ public sealed class FaultIsolationTests
 				await fault.SetModeAsync(faultMode);
 
 				var sql = _infra.CreateIsolatedConnectionString($"{profile.Name}{protocol}".Replace("-", "", StringComparison.Ordinal));
+				shapePermit = await ShapeHostSet.EnterShapeAsync(shape.Shape);
 				await GeneratedDbAccess.MigrateViaEfAsync(shape, sql);
 				var overlay = new RuntimeHostOverlay(profile.Role,
 													 new Dictionary<string, string?>(StringComparer.Ordinal)
@@ -92,7 +93,9 @@ public sealed class FaultIsolationTests
 													  DestinationMode.ReceiverAvailable,
 													  productionReceiver: null,
 													  armRetry,
-													  overlay);
+													  overlay,
+													  developmentReceiverUrl: collector.GrpcEndpoint,
+													  shapePermit: shapePermit);
 				AssertBinding(profile, hosts);
 				var processIds = CaptureProcessIds(profile, hosts);
 				var faultedProcessId = processIds[profile.Role];
@@ -191,6 +194,7 @@ public sealed class FaultIsolationTests
 			finally
 			{
 				await DisposeQuietly(hosts);
+				await DisposeQuietly(shapePermit);
 				await DisposeQuietly(fault);
 				await DisposeQuietly(collector);
 			}

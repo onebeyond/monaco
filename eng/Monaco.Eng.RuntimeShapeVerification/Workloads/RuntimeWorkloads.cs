@@ -24,53 +24,69 @@ internal static class RuntimeWorkloads
 
 		if (mode == DestinationMode.ReceiverAvailable)
 		{
-			receiver.Should().NotBeNull("Receiver available requires the Development OTLP receiver on :4317.");
+			receiver.Should().NotBeNull("Receiver available requires the development OTLP receiver.");
 			receiver.Clear();
 		}
 
 		var sql = infra.CreateIsolatedConnectionString($"{shape.Id}-{mode}");
-		await GeneratedDbAccess.MigrateViaEfAsync(shape, sql);
-		var hostBinaries = mode == DestinationMode.ProductionOverride ? SnapshotHostBinaries(shape) : null;
-		var armRetry = shape.Options is { Worker: true, MassTransit: true, Api: true };
-		await using var hosts = await ShapeHostSet.StartAsync(shape, infra, sql, mode, mode == DestinationMode.ProductionOverride ? receiver : null, armRetry);
-
-		var token = await AuthTokenHelper.TryGetAdministratorTokenAsync(infra, shape);
-		var entryClient = shape.Options.Gateway ? hosts.GatewayClient! : hosts.ApiClient;
-		if (entryClient is not null)
-			AuthTokenHelper.AttachBearer(entryClient, token);
-		if (hosts.ApiClient is not null && !ReferenceEquals(hosts.ApiClient, entryClient))
-			AuthTokenHelper.AttachBearer(hosts.ApiClient, token);
-
-		switch (shape.Shape)
+		var shapePermit = await ShapeHostSet.EnterShapeAsync(shape.Shape);
+		try
 		{
-			case RuntimeShape.FullApiWorker:
-			case RuntimeShape.FullApiWorkerWithoutTests:
-				await RunFullApiWorkerAsync(shape, hosts, sql, entryClient!, receiver, mode, expectGateway: false);
-				break;
-			case RuntimeShape.GatewayFull:
-				await RunFullApiWorkerAsync(shape, hosts, sql, entryClient!, receiver, mode, expectGateway: true);
-				break;
-			case RuntimeShape.LeanApi:
-				await RunLeanApiAsync(shape, sql, entryClient!, receiver, mode);
-				break;
-			case RuntimeShape.PublisherApi:
-				await RunPublisherApiAsync(shape, hosts, sql, entryClient!, receiver, mode);
-				break;
-			case RuntimeShape.WorkerConsumer:
-				await WorkerConsumerDriver.ExecuteAsync(shape, hosts, infra, sql, receiver, mode);
-				AssertAbsences(shape, expectGateway: false);
-				break;
-			case RuntimeShape.WorkerBaseline:
-				await WorkerBaselineDriver.ExecuteAsync(shape, hosts, sql, receiver, mode);
-				AssertAbsences(shape, expectGateway: false);
-				break;
-			default:
-				throw new ArgumentOutOfRangeException(nameof(shape), shape.Shape, "Unknown runtime shape.");
-		}
+			await GeneratedDbAccess.MigrateViaEfAsync(shape, sql);
+			var hostBinaries = mode == DestinationMode.ProductionOverride ? SnapshotHostBinaries(shape) : null;
+			var armRetry = shape.Options is { Worker: true, MassTransit: true, Api: true };
+			var developmentReceiverUrl = mode == DestinationMode.ReceiverAvailable ? receiver?.GrpcEndpoint : null;
+			await using var hosts = await ShapeHostSet.StartAsync(shape,
+																  infra,
+																  sql,
+																  mode,
+																  mode == DestinationMode.ProductionOverride ? receiver : null,
+																  armRetry,
+																  developmentReceiverUrl: developmentReceiverUrl,
+																  shapePermit: shapePermit);
 
-		if (hostBinaries is not null)
-			foreach (var (path, written) in hostBinaries)
-				File.GetLastWriteTimeUtc(path).Should().Be(written, $"{path} must stay the DA binary when only OTEL_EXPORTER_OTLP_* changes.");
+			var token = await AuthTokenHelper.TryGetAdministratorTokenAsync(infra, shape);
+			var entryClient = shape.Options.Gateway ? hosts.GatewayClient! : hosts.ApiClient;
+			if (entryClient is not null)
+				AuthTokenHelper.AttachBearer(entryClient, token);
+			if (hosts.ApiClient is not null && !ReferenceEquals(hosts.ApiClient, entryClient))
+				AuthTokenHelper.AttachBearer(hosts.ApiClient, token);
+
+			switch (shape.Shape)
+			{
+				case RuntimeShape.FullApiWorker:
+				case RuntimeShape.FullApiWorkerWithoutTests:
+					await RunFullApiWorkerAsync(shape, hosts, sql, entryClient!, receiver, mode, expectGateway: false);
+					break;
+				case RuntimeShape.GatewayFull:
+					await RunFullApiWorkerAsync(shape, hosts, sql, entryClient!, receiver, mode, expectGateway: true);
+					break;
+				case RuntimeShape.LeanApi:
+					await RunLeanApiAsync(shape, sql, entryClient!, receiver, mode);
+					break;
+				case RuntimeShape.PublisherApi:
+					await RunPublisherApiAsync(shape, hosts, sql, entryClient!, receiver, mode);
+					break;
+				case RuntimeShape.WorkerConsumer:
+					await WorkerConsumerDriver.ExecuteAsync(shape, hosts, infra, sql, receiver, mode);
+					AssertAbsences(shape, expectGateway: false);
+					break;
+				case RuntimeShape.WorkerBaseline:
+					await WorkerBaselineDriver.ExecuteAsync(shape, hosts, sql, receiver, mode);
+					AssertAbsences(shape, expectGateway: false);
+					break;
+				default:
+					throw new ArgumentOutOfRangeException(nameof(shape), shape.Shape, "Unknown runtime shape.");
+			}
+
+			if (hostBinaries is not null)
+				foreach (var (path, written) in hostBinaries)
+					File.GetLastWriteTimeUtc(path).Should().Be(written, $"{path} must stay the DA binary when only OTEL_EXPORTER_OTLP_* changes.");
+		}
+		finally
+		{
+			await shapePermit.DisposeAsync();
+		}
 	}
 
 	private static Dictionary<string, DateTime> SnapshotHostBinaries(GeneratedShape shape)

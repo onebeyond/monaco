@@ -36,7 +36,7 @@ public enum RuntimeShape
 
 public enum DestinationMode
 {
-	/// <summary>Development OTLP defaults with the receiver listening on :4317.</summary>
+	/// <summary>Development OTLP defaults. The receiver listens on its own host port and does not bind 4317.</summary>
 	ReceiverAvailable,
 
 	/// <summary>Development OTLP defaults with nothing listening.</summary>

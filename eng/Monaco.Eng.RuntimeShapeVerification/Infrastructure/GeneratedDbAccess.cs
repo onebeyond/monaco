@@ -135,6 +135,7 @@ internal static class GeneratedDbAccess
 		return Convert.ToInt32(result);
 	}
 
+	private static readonly SemaphoreSlim EfToolRestoreGate = new(1, 1);
 	private static int _efToolRestored;
 
 	internal static async Task MigrateViaEfAsync(GeneratedShape shape, string connectionString)
@@ -165,16 +166,27 @@ internal static class GeneratedDbAccess
 		if (Volatile.Read(ref _efToolRestored) == 1)
 			return;
 
-		var startInfo = new ProcessStartInfo("dotnet", "tool restore")
-						{
-							WorkingDirectory = monacoRoot,
-							RedirectStandardOutput = true,
-							RedirectStandardError = true,
-							UseShellExecute = false,
-							CreateNoWindow = true
-						};
-		await RunCapturedAsync(startInfo, "dotnet tool restore");
-		Volatile.Write(ref _efToolRestored, 1);
+		await EfToolRestoreGate.WaitAsync();
+		try
+		{
+			if (Volatile.Read(ref _efToolRestored) == 1)
+				return;
+
+			var startInfo = new ProcessStartInfo("dotnet", "tool restore")
+							{
+								WorkingDirectory = monacoRoot,
+								RedirectStandardOutput = true,
+								RedirectStandardError = true,
+								UseShellExecute = false,
+								CreateNoWindow = true
+							};
+			await RunCapturedAsync(startInfo, "dotnet tool restore");
+			Volatile.Write(ref _efToolRestored, 1);
+		}
+		finally
+		{
+			EfToolRestoreGate.Release();
+		}
 	}
 
 	private static async Task RunCapturedAsync(ProcessStartInfo startInfo, string failure)

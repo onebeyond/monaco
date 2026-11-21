@@ -22,65 +22,127 @@ public sealed class OtlpSignalReceiver : IAsyncDisposable
 	private OtlpSignalReceiver(WebApplication application,
 							   ConcurrentQueue<OtlpEntry> entries,
 							   IContainer? grpcBridge,
-							   string? bridgeConfigPath)
+							   string? bridgeConfigPath,
+							   string? grpcEndpoint)
 	{
 		_application = application;
 		_entries = entries;
 		_grpcBridge = grpcBridge;
 		_bridgeConfigPath = bridgeConfigPath;
 		HttpEndpoint = application.Urls.Single();
+		GrpcEndpoint = grpcEndpoint;
 	}
 
 	public const string ProductionAuthorization = "Bearer runtime-shape-verify";
 
 	public string HttpEndpoint { get; }
 
+	public string? GrpcEndpoint { get; }
+
 	public static Task EnsureDevelopmentPortFreeAsync() =>
 		FreeHostPortAsync();
 
 	public static async Task<OtlpSignalReceiver> StartDevelopmentAsync()
 	{
-		await FreeHostPortAsync();
 		var http = await StartHttpCoreAsync();
-		var hostPort = new Uri(http.HttpEndpoint).Port;
-		var config = $$"""
-					   receivers:
-					     otlp:
-					       protocols:
-					         grpc:
-					           endpoint: 0.0.0.0:4317
-					   exporters:
-					     otlphttp:
-					       endpoint: http://host.docker.internal:{{hostPort}}
-					       compression: none
-					       tls:
-					         insecure: true
-					   service:
-					     pipelines:
-					       traces:
-					         receivers: [otlp]
-					         exporters: [otlphttp]
-					       metrics:
-					         receivers: [otlp]
-					         exporters: [otlphttp]
-					       logs:
-					         receivers: [otlp]
-					         exporters: [otlphttp]
-					   """;
-		var configPath = Path.Combine(Path.GetTempPath(), $"otel-bridge-{Guid.NewGuid():N}.yaml");
-		await File.WriteAllTextAsync(configPath, config);
-		var bridge = new ContainerBuilder("otel/opentelemetry-collector-contrib:0.120.0").WithPortBinding(4317, 4317)
+		IContainer? bridge = null;
+		string? configPath = null;
+		try
+		{
+			var grpcHostPort = NextDevelopmentHostPort();
+			var hostPort = new Uri(http.HttpEndpoint).Port;
+			var config = $$"""
+						   receivers:
+						     otlp:
+						       protocols:
+						         grpc:
+						           endpoint: 0.0.0.0:4317
+						   exporters:
+						     otlphttp:
+						       endpoint: http://host.docker.internal:{{hostPort}}
+						       compression: none
+						       tls:
+						         insecure: true
+						   service:
+						     pipelines:
+						       traces:
+						         receivers: [otlp]
+						         exporters: [otlphttp]
+						       metrics:
+						         receivers: [otlp]
+						         exporters: [otlphttp]
+						       logs:
+						         receivers: [otlp]
+						         exporters: [otlphttp]
+						   """;
+			configPath = Path.Combine(Path.GetTempPath(), $"otel-bridge-{Guid.NewGuid():N}.yaml");
+			await File.WriteAllTextAsync(configPath, config);
+			bridge = new ContainerBuilder("otel/opentelemetry-collector-contrib:0.120.0").WithPortBinding(grpcHostPort, 4317)
 																						 .WithBindMount(configPath, "/etc/otelcol-contrib/config.yaml")
 																						 .WithCommand("--config=/etc/otelcol-contrib/config.yaml")
 																						 .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("Everything is ready"))
 																						 .Build();
-		await bridge.StartAsync();
-		return new(http._application, http._entries, bridge, configPath);
+			await bridge.StartAsync();
+			var mappedPort = bridge.GetMappedPublicPort(4317);
+			if (mappedPort == 4317)
+				throw new InvalidOperationException("A development receiver must not bind host port 4317.");
+
+			return new(http._application, http._entries, bridge, configPath, $"http://127.0.0.1:{mappedPort}");
+		}
+		catch
+		{
+			if (bridge is not null)
+			{
+				try
+				{
+					await bridge.DisposeAsync();
+				}
+				catch
+				{
+					// A bridge disposal failure must not skip the HTTP receiver or the config file.
+				}
+			}
+
+			try
+			{
+				await http.DisposeAsync();
+			}
+			catch
+			{
+				// An HTTP disposal failure must not skip the config file.
+			}
+
+			if (configPath is not null)
+			{
+				try
+				{
+					File.Delete(configPath);
+				}
+				catch
+				{
+					// best effort
+				}
+			}
+
+			throw;
+		}
+	}
+
+	private static int NextDevelopmentHostPort()
+	{
+		int port;
+		do
+		{
+			port = ShapeHostSet.GetFreeTcpPort();
+		}
+		while (port == 4317);
+
+		return port;
 	}
 
 	private static async Task FreeHostPortAsync()
 	{
-		// Prior aborted runs leave otelcol on :4317; reuse would fail DA binding.
+		// Aborted runs leave collector containers. The suite lease calls this once, before any host set starts.
 		try
 		{
 			var list = new System.Diagnostics.ProcessStartInfo("docker", "ps -q --filter ancestor=otel/opentelemetry-collector-contrib:0.120.0")
@@ -133,7 +195,7 @@ public sealed class OtlpSignalReceiver : IAsyncDisposable
 									 context.Response.StatusCode = StatusCodes.Status200OK;
 								 });
 		await app.StartAsync();
-		return new(app, entries, null, null);
+		return new(app, entries, null, null, null);
 	}
 
 	public IReadOnlyDictionary<string, string?> ProductionOverrideConfiguration(string? headers = null)

@@ -353,16 +353,81 @@ internal enum RuntimeHostRole
 internal sealed record RuntimeHostOverlay(RuntimeHostRole Role, IReadOnlyDictionary<string, string?> Environment);
 
 [ExcludeFromCodeCoverage]
+internal sealed class ShapeOccupancy
+{
+	private readonly ConcurrentDictionary<RuntimeShape, SemaphoreSlim> _gates = new();
+	private int _active;
+	private int _peak;
+
+	internal int Peak =>
+		Volatile.Read(ref _peak);
+
+	internal async Task<Permit> EnterAsync(RuntimeShape shape)
+	{
+		var gate = _gates.GetOrAdd(shape, static _ => new SemaphoreSlim(1, 1));
+		await gate.WaitAsync();
+		var active = Interlocked.Increment(ref _active);
+		int prior;
+		while (true)
+		{
+			prior = Volatile.Read(ref _peak);
+			if (prior >= active || Interlocked.CompareExchange(ref _peak, active, prior) == prior)
+				break;
+		}
+
+		return new Permit(this, gate);
+	}
+
+	internal sealed class Permit : IAsyncDisposable
+	{
+		private readonly ShapeOccupancy _owner;
+		private readonly SemaphoreSlim _gate;
+		private int _released;
+
+		internal Permit(ShapeOccupancy owner, SemaphoreSlim gate)
+		{
+			_owner = owner;
+			_gate = gate;
+		}
+
+		public ValueTask DisposeAsync()
+		{
+			if (Interlocked.Exchange(ref _released, 1) != 0)
+				return ValueTask.CompletedTask;
+
+			Interlocked.Decrement(ref _owner._active);
+			_gate.Release();
+			return ValueTask.CompletedTask;
+		}
+	}
+}
+
+[ExcludeFromCodeCoverage]
 internal sealed class ShapeHostSet : IAsyncDisposable
 {
 	private readonly List<IHost> _hosts = [];
 	private readonly List<IDisposable> _environmentScopes = [];
-	private readonly List<string> _processEnvironmentKeys = [];
 	private readonly List<string> _hostDllPaths = [];
 	private ProcessHost? _apiProcess;
 	private ProcessHost? _gatewayProcess;
 	private ProcessHost? _workerProcess;
 	private int _disposed;
+	private int _countsAsActive;
+	private readonly ShapeOccupancy.Permit? _shapePermit;
+	private static readonly ShapeOccupancy Occupancy = new();
+	private static int _activeSets;
+	private static int _peakSets;
+
+	internal static int PeakActiveSets =>
+		Volatile.Read(ref _peakSets);
+
+	internal static Task<ShapeOccupancy.Permit> EnterShapeAsync(RuntimeShape shape) =>
+		Occupancy.EnterAsync(shape);
+
+	internal ShapeHostSet(ShapeOccupancy.Permit? shapePermit = null)
+	{
+		_shapePermit = shapePermit;
+	}
 
 	public string? RetryMarkerPath { get; private set; }
 	public string? StampMarkerPath { get; private set; }
@@ -394,6 +459,42 @@ internal sealed class ShapeHostSet : IAsyncDisposable
 	private static IReadOnlyDictionary<string, string?>? OverlayFor(RuntimeHostOverlay? overlay, RuntimeHostRole role) =>
 		overlay is { } value && value.Role == role ? value.Environment : null;
 
+	internal static Dictionary<string, string?> CreateChildExportSettings(DestinationMode mode,
+																		 string? developmentReceiverUrl,
+																		 OtlpSignalReceiver? productionReceiver)
+	{
+		switch (mode)
+		{
+			case DestinationMode.ReceiverAvailable:
+				if (string.IsNullOrWhiteSpace(developmentReceiverUrl))
+					throw new InvalidOperationException("Development export requires the receiver gRPC URL.");
+
+				return new(StringComparer.Ordinal)
+					   {
+						   ["OTEL_EXPORTER_OTLP_ENDPOINT"] = developmentReceiverUrl,
+						   ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "grpc",
+						   ["OTEL_EXPORTER_OTLP_HEADERS"] = null
+					   };
+			case DestinationMode.ReceiverUnavailable:
+				return new(StringComparer.Ordinal)
+					   {
+						   ["OTEL_EXPORTER_OTLP_ENDPOINT"] = "http://localhost:4317",
+						   ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "grpc",
+						   ["OTEL_EXPORTER_OTLP_HEADERS"] = null
+					   };
+			case DestinationMode.ProductionOverride:
+				if (productionReceiver is null)
+					throw new InvalidOperationException("Production override requires the OTLP receiver.");
+
+				return new(productionReceiver.ProductionOverrideConfiguration($"Authorization={OtlpSignalReceiver.ProductionAuthorization}"),
+						   StringComparer.Ordinal);
+			default:
+				throw new ArgumentOutOfRangeException(nameof(mode),
+													  mode,
+													  "Unknown destination mode.");
+		}
+	}
+
 	public static async Task<ShapeHostSet> StartAsync(GeneratedShape shape,
 													  InfrastructureFixture infra,
 													  string sqlConnectionString,
@@ -401,31 +502,18 @@ internal sealed class ShapeHostSet : IAsyncDisposable
 													  OtlpSignalReceiver? productionReceiver,
 													  bool armConsumeRetry,
 													  RuntimeHostOverlay? hostOverlay = null,
-													  IReadOnlyDictionary<string, string?>? childEnvironment = null)
+													  IReadOnlyDictionary<string, string?>? childEnvironment = null,
+													  string? developmentReceiverUrl = null,
+													  ShapeOccupancy.Permit? shapePermit = null)
 	{
-		// Prior cells (or aborted startups) must not leave API/Gateway/Worker exporters alive.
-		OrphanHostKiller.KillRuntimeShapeHosts();
-
-		var set = new ShapeHostSet();
+		// The same generated output is migrated and hosted. Hold the shape from that migration until dispose.
+		shapePermit ??= await Occupancy.EnterAsync(shape.Shape);
+		var set = new ShapeHostSet(shapePermit);
 		try
 		{
-			var otlp = mode == DestinationMode.ProductionOverride
-						   ? productionReceiver!.ProductionOverrideConfiguration(headers: $"Authorization={OtlpSignalReceiver.ProductionAuthorization}")
-						   : null;
-			var config = HostConfiguration.InfrastructureOverrides(shape,
-																   infra,
-																   sqlConnectionString,
-																   otlp);
-			// In-process hosts load configuration before the factory callback can append a source.
-			// Environment variables are the source that still wins over the generated JSON.
-			set.ApplyProcessEnvironment(config);
-			if (mode != DestinationMode.ProductionOverride)
-			{
-				// Match checked-in Development OTLP. HostFactoryResolver keeps the test content root, so
-				// generated appsettings.Development.json is not loaded unless we also inject these keys.
-				set.SetProcessEnvironment("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317");
-				set.SetProcessEnvironment("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc");
-			}
+			var config = HostConfiguration.InfrastructureOverrides(shape, infra, sqlConnectionString);
+			foreach (var pair in CreateChildExportSettings(mode, developmentReceiverUrl, productionReceiver))
+				config[pair.Key] = pair.Value;
 
 			if (shape.Options is { Api: true, Gateway: true })
 			{
@@ -510,6 +598,8 @@ internal sealed class ShapeHostSet : IAsyncDisposable
 				await set._workerProcess.WaitForOutputAsync(readinessText, TimeSpan.FromSeconds(90));
 			}
 
+			NoteRunning();
+			set._countsAsActive = 1;
 			return set;
 		}
 		catch
@@ -524,72 +614,65 @@ internal sealed class ShapeHostSet : IAsyncDisposable
 		if (Interlocked.Exchange(ref _disposed, 1) != 0)
 			return;
 
-		ClearProcessEnvironment();
-		foreach (var scope in _environmentScopes)
-			scope.Dispose();
-		_environmentScopes.Clear();
-		ApiClient?.Dispose();
-		GatewayClient?.Dispose();
+		if (Interlocked.Exchange(ref _countsAsActive, 0) == 1)
+			NoteStopped();
 
-		var tracked = new List<ProcessHost?> { _apiProcess, _gatewayProcess, _workerProcess };
-		foreach (var host in tracked.OfType<ProcessHost>())
-			await host.DisposeAsync();
-
-		_apiProcess = null;
-		_gatewayProcess = null;
-		_workerProcess = null;
-
-		for (var i = _hosts.Count - 1; i >= 0; i--)
+		try
 		{
-			try
+			foreach (var scope in _environmentScopes)
+				scope.Dispose();
+			_environmentScopes.Clear();
+			ApiClient?.Dispose();
+			GatewayClient?.Dispose();
+
+			var tracked = new List<ProcessHost?> { _apiProcess, _gatewayProcess, _workerProcess };
+			foreach (var host in tracked.OfType<ProcessHost>())
+				await host.DisposeAsync();
+
+			_apiProcess = null;
+			_gatewayProcess = null;
+			_workerProcess = null;
+
+			for (var i = _hosts.Count - 1; i >= 0; i--)
 			{
-				await _hosts[i].StopAsync(TimeSpan.FromSeconds(5));
-			}
-			catch
-			{
-				// best-effort stop before dispose
+				try
+				{
+					await _hosts[i].StopAsync(TimeSpan.FromSeconds(5));
+				}
+				catch
+				{
+					// best-effort stop before dispose
+				}
+
+				_hosts[i].Dispose();
 			}
 
-			_hosts[i].Dispose();
+			_hosts.Clear();
+
+			if (_hostDllPaths.Count > 0)
+				OrphanHostKiller.KillByDllPaths(_hostDllPaths);
 		}
-
-		_hosts.Clear();
-
-		if (_hostDllPaths.Count > 0)
-			OrphanHostKiller.KillByDllPaths(_hostDllPaths);
-		else
-			OrphanHostKiller.KillRuntimeShapeHosts();
-	}
-
-	private void ApplyProcessEnvironment(IReadOnlyDictionary<string, string?> configuration)
-	{
-		SetProcessEnvironment("ASPNETCORE_ENVIRONMENT", "Development");
-		SetProcessEnvironment("DOTNET_ENVIRONMENT", "Development");
-		foreach (var pair in configuration)
+		finally
 		{
-			if (pair.Value is null)
-				continue;
-
-			var key = pair.Key.Contains(':', StringComparison.Ordinal)
-						  ? pair.Key.Replace(":", "__", StringComparison.Ordinal)
-						  : pair.Key;
-			SetProcessEnvironment(key, pair.Value);
+			if (_shapePermit is not null)
+				await _shapePermit.DisposeAsync();
 		}
 	}
 
-	private void SetProcessEnvironment(string key, string value)
+	private static void NoteRunning()
 	{
-		Environment.SetEnvironmentVariable(key, value);
-		_processEnvironmentKeys.Add(key);
+		var active = Interlocked.Increment(ref _activeSets);
+		int prior;
+		while (true)
+		{
+			prior = Volatile.Read(ref _peakSets);
+			if (prior >= active || Interlocked.CompareExchange(ref _peakSets, active, prior) == prior)
+				break;
+		}
 	}
 
-	private void ClearProcessEnvironment()
-	{
-		foreach (var key in _processEnvironmentKeys)
-			Environment.SetEnvironmentVariable(key, null);
-
-		_processEnvironmentKeys.Clear();
-	}
+	private static void NoteStopped() =>
+		Interlocked.Decrement(ref _activeSets);
 
 	private static string DeployWorkerHook(GeneratedShape shape)
 	{
@@ -606,13 +689,18 @@ internal sealed class ShapeHostSet : IAsyncDisposable
 		return destination;
 	}
 
-	private static int GetFreeTcpPort()
+	internal static int GetFreeTcpPort()
 	{
-		var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
-		listener.Start();
-		var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
-		listener.Stop();
-		return port;
+		while (true)
+		{
+			var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+			listener.Start();
+			var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+			listener.Stop();
+			// 4317 is the receiver-unavailable export port.
+			if (port != 4317)
+				return port;
+		}
 	}
 }
 
@@ -642,6 +730,56 @@ internal sealed class ProcessHost : IAsyncDisposable
 			lock (_outputGate)
 				return _stdout.ToString() + _stderr.ToString();
 		}
+	}
+
+	internal static void CopyToChildEnvironment(IDictionary<string, string?> target,
+												IReadOnlyDictionary<string, string?> environment,
+												IReadOnlyDictionary<string, string?>? rawEnvironment = null,
+												IReadOnlyDictionary<string, string?>? environmentOverlay = null,
+												IReadOnlyDictionary<string, string?>? childEnvironment = null)
+	{
+		// ProcessStartInfo inherits the parent environment; strip Worker-only OTEL resource stamps.
+		target.Remove("OTEL_SERVICE_NAME");
+		foreach (var pair in environment)
+		{
+			// Pass OTEL_EXPORTER_OTLP_* and flat keys as-is; map hierarchical config keys to env form.
+			var key = pair.Key.Contains(':', StringComparison.Ordinal)
+						  ? pair.Key.Replace(":", "__", StringComparison.Ordinal)
+						  : pair.Key;
+			if (pair.Value is null)
+			{
+				if (key.StartsWith("OTEL_", StringComparison.OrdinalIgnoreCase))
+					target.Remove(key);
+
+				continue;
+			}
+
+			target[key] = pair.Value;
+		}
+
+		if (rawEnvironment is not null)
+			foreach (var pair in rawEnvironment)
+			{
+				if (pair.Value is null)
+					continue;
+
+				target[pair.Key] = pair.Value;
+			}
+
+		// Signal-specific variables outrank OTEL_EXPORTER_OTLP_ENDPOINT, including on a host with no overlay.
+		foreach (var signal in new[] { "TRACES", "METRICS", "LOGS" })
+		{
+			target.Remove($"OTEL_EXPORTER_OTLP_{signal}_ENDPOINT");
+			target.Remove($"OTEL_EXPORTER_OTLP_{signal}_PROTOCOL");
+		}
+
+		// The set's OTLP target is already on this child. The overlay replaces it on this role only.
+		if (environmentOverlay is not null)
+			ApplyExportOverlay(target, environmentOverlay);
+
+		// Child-only. A null value drops an inherited key so one row cannot leak a sampler argument into the next.
+		if (childEnvironment is not null)
+			ApplyChildEnvironment(target, childEnvironment);
 	}
 
 	internal static void ApplyChildEnvironment(IDictionary<string, string?> environment,
@@ -697,36 +835,11 @@ internal sealed class ProcessHost : IAsyncDisposable
 								["DOTNET_ENVIRONMENT"] = "Development"
 							}
 						};
-		// ProcessStartInfo inherits the parent environment; strip Worker-only OTEL resource stamps.
-		startInfo.Environment.Remove("OTEL_SERVICE_NAME");
-		foreach (var pair in environment)
-		{
-			if (pair.Value is null)
-				continue;
-
-			// Pass OTEL_EXPORTER_OTLP_* and flat keys as-is; map hierarchical config keys to env form.
-			var key = pair.Key.Contains(':', StringComparison.Ordinal)
-						  ? pair.Key.Replace(":", "__", StringComparison.Ordinal)
-						  : pair.Key;
-			startInfo.Environment[key] = pair.Value;
-		}
-
-		if (rawEnvironment is not null)
-			foreach (var pair in rawEnvironment)
-			{
-				if (pair.Value is null)
-					continue;
-
-				startInfo.Environment[pair.Key] = pair.Value;
-			}
-
-		// The Development OTLP endpoint is already inherited. The overlay replaces it on this host only.
-		if (environmentOverlay is not null)
-			ApplyExportOverlay(startInfo.Environment, environmentOverlay);
-
-		// Child-only. A null value drops an inherited key so one row cannot leak a sampler argument into the next.
-		if (childEnvironment is not null)
-			ApplyChildEnvironment(startInfo.Environment, childEnvironment);
+		CopyToChildEnvironment(startInfo.Environment,
+							   environment,
+							   rawEnvironment,
+							   environmentOverlay,
+							   childEnvironment);
 
 		var host = new ProcessHost(Process.Start(startInfo) ?? throw new InvalidOperationException($"Failed to start {dllPath}"));
 		host._process.OutputDataReceived += (_, eventArgs) =>

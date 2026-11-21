@@ -9,8 +9,7 @@ using Xunit;
 namespace Monaco.Eng.RuntimeShapeVerification;
 
 [ExcludeFromCodeCoverage]
-[Collection("RuntimeShapeVerification")]
-public sealed class SamplingPropagationTests
+public sealed class SamplingPropagationTests : IClassFixture<RuntimeSuiteLease>
 {
 	private const string UnexportedTraceSentence =
 		"An Operational Log may include a TraceId for a trace that was not sampled and not exported. That TraceId is correlation context, not an exported trace.";
@@ -25,10 +24,10 @@ public sealed class SamplingPropagationTests
 	private readonly ShapeHiveFixture _shapes;
 	private readonly InfrastructureFixture _infra;
 
-	public SamplingPropagationTests(ShapeHiveFixture shapes, InfrastructureFixture infra)
+	public SamplingPropagationTests(RuntimeSuiteLease lease)
 	{
-		_shapes = shapes;
-		_infra = infra;
+		_shapes = lease.Shapes;
+		_infra = lease.Infrastructure;
 	}
 
 	public static IEnumerable<object[]> Rows()
@@ -56,6 +55,7 @@ public sealed class SamplingPropagationTests
 		var argumentBefore = Environment.GetEnvironmentVariable("OTEL_TRACES_SAMPLER_ARG");
 		OtlpSignalReceiver? receiver = null;
 		ShapeHostSet? hosts = null;
+		var shapePermit = await ShapeHostSet.EnterShapeAsync(shape.Shape);
 		try
 		{
 			_infra.EnsureDocker();
@@ -71,7 +71,9 @@ public sealed class SamplingPropagationTests
 												  DestinationMode.ReceiverAvailable,
 												  productionReceiver: null,
 												  armRetry,
-												  childEnvironment: childEnvironment);
+												  childEnvironment: childEnvironment,
+												  developmentReceiverUrl: receiver.GrpcEndpoint,
+												  shapePermit: shapePermit);
 			Environment.GetEnvironmentVariable("OTEL_TRACES_SAMPLER").Should().Be(samplerBefore);
 			Environment.GetEnvironmentVariable("OTEL_TRACES_SAMPLER_ARG").Should().Be(argumentBefore);
 
@@ -110,10 +112,23 @@ public sealed class SamplingPropagationTests
 		}
 		finally
 		{
-			if (hosts is not null)
-				await hosts.DisposeAsync();
-			if (receiver is not null)
-				await receiver.DisposeAsync();
+			try
+			{
+				if (hosts is not null)
+					await hosts.DisposeAsync();
+			}
+			finally
+			{
+				try
+				{
+					await shapePermit.DisposeAsync();
+				}
+				finally
+				{
+					if (receiver is not null)
+						await receiver.DisposeAsync();
+				}
+			}
 		}
 	}
 
