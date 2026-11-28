@@ -1,0 +1,50 @@
+name: Observability characterization
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to measure
+        required: false
+        default: main
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  characterize:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      TZ: UTC
+    steps:
+      - name: Checkout selected ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.x
+
+      - name: Build characterization runner
+        run: dotnet build eng/Monaco.Eng.Characterization/Monaco.Eng.Characterization.csproj -c Release --nologo
+
+      - name: Measure telemetry overhead
+        run: dotnet run --project eng/Monaco.Eng.Characterization/Monaco.Eng.Characterization.csproj -c Release --no-build -- --output observability-characterization-v1.json
+
+      - name: Require a schema-valid authoritative file
+        run: dotnet run --project eng/Monaco.Eng.Characterization/Monaco.Eng.Characterization.csproj -c Release --no-build -- --validate observability-characterization-v1.json
+
+      - name: Upload advisory evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: observability-characterization-v1
+          path: observability-characterization-v1.json
+          if-no-files-found: error
+
+      - name: Write the job summary from the authoritative file
+        run: dotnet run --project eng/Monaco.Eng.Characterization/Monaco.Eng.Characterization.csproj -c Release --no-build -- --summarize observability-characterization-v1.json >> "$GITHUB_STEP_SUMMARY"

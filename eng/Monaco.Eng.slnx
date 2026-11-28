@@ -1,4 +1,6 @@
 <Solution>
+  <Project Path="Monaco.Eng.Characterization/Monaco.Eng.Characterization.csproj" />
+  <Project Path="Monaco.Eng.Characterization.Tests/Monaco.Eng.Characterization.Tests.csproj" />
   <Project Path="Monaco.Eng.FaultOtlpReceiver/Monaco.Eng.FaultOtlpReceiver.csproj" />
   <Project Path="Monaco.Eng.GeneratedShapeHarness/Monaco.Eng.GeneratedShapeHarness.csproj" />
   <Project Path="Monaco.Eng.RuntimeShapeVerification/Monaco.Eng.RuntimeShapeVerification.csproj" />
