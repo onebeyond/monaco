@@ -1,20 +1,53 @@
 name: Release to NuGet
 
 on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to resolve
+        required: false
+        default: main
   release:
     types: [published]
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  candidate:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    concurrency:
+      group: monaco-template-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
     steps:
-    - name: Checkout
+    - name: Checkout ref
       uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.ref || 'main' }}
+        fetch-depth: 0
     - name: Setup .NET SDK
       uses: actions/setup-dotnet@v4
       with:
         dotnet-version: 10.x
+    - name: Resolve commit
+      env:
+        DISPATCH_REF: ${{ inputs.ref }}
+      run: |
+        set -euo pipefail
+        ref="$DISPATCH_REF"
+        if [ -z "$ref" ]; then
+          ref=main
+        fi
+        git ls-remote origin "$ref" > "$RUNNER_TEMP/ls-remote.txt"
+        dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- preflight \
+          --nuspec src/Monaco.Template.nuspec \
+          --ls-remote "$RUNNER_TEMP/ls-remote.txt" \
+          --ref "$ref" \
+          --out "$RUNNER_TEMP/identity.json"
+        sha=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/identity.json" --property commitSha)
+        git fetch --no-tags origin "$sha"
+        git checkout --detach "$sha"
     - name: Install Mono
       run: |
         sudo apt-get update
@@ -23,7 +56,212 @@ jobs:
       uses: nuget/setup-nuget@v2
       with:
         nuget-version: 'latest'
+    - name: Collect collision probes
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        ver=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/identity.json" --property nugetVersion)
+        tag=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/identity.json" --property tag)
+        url="https://api.nuget.org/v3-flatcontainer/monaco.template/${ver}/monaco.template.${ver}.nupkg"
+        set +e
+        status=$(curl -sS --max-time 60 -o /dev/null -w "%{http_code}" "$url")
+        code=$?
+        set -e
+        if [ "$code" -ne 0 ]; then
+          printf 'tool-exit: %s\nhttp-status:\n' "$code" > "$RUNNER_TEMP/nuget-probe.txt"
+        else
+          printf 'tool-exit: 0\nhttp-status: %s\n' "$status" > "$RUNNER_TEMP/nuget-probe.txt"
+        fi
+        set +e
+        lines=$(git ls-remote origin "refs/tags/${tag}")
+        tag_code=$?
+        set -e
+        if [ "$tag_code" -ne 0 ]; then
+          printf 'tool-exit: %s\nstate: error\n' "$tag_code" > "$RUNNER_TEMP/tag-probe.txt"
+        elif [ -z "$lines" ]; then
+          printf 'tool-exit: 0\nstate: absent\n' > "$RUNNER_TEMP/tag-probe.txt"
+        elif [ "$(printf '%s\n' "$lines" | wc -l)" -eq 1 ]; then
+          printf 'tool-exit: 0\nstate: present\nname: %s\n' "$tag" > "$RUNNER_TEMP/tag-probe.txt"
+        else
+          printf 'tool-exit: 0\nstate: error\n' > "$RUNNER_TEMP/tag-probe.txt"
+        fi
+        set +e
+        view=$(gh release view "$tag" --json isDraft,tagName 2>"$RUNNER_TEMP/gh-release.err")
+        release_code=$?
+        set -e
+        if [ "$release_code" -eq 0 ]; then
+          printf '%s' "$view" > "$RUNNER_TEMP/gh-release.json"
+          draft=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/gh-release.json" --property isDraft)
+          printf 'tool-exit: 0\nstate: present\nis-draft: %s\ntag: %s\n' "$draft" "$tag" > "$RUNNER_TEMP/release-probe.txt"
+        elif grep -qi 'not found' "$RUNNER_TEMP/gh-release.err"; then
+          printf 'tool-exit: %s\nstate: absent\n' "$release_code" > "$RUNNER_TEMP/release-probe.txt"
+        else
+          printf 'tool-exit: %s\nstate: error\n' "$release_code" > "$RUNNER_TEMP/release-probe.txt"
+        fi
+    - name: Preflight collisions
+      run: |
+        set -euo pipefail
+        dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- preflight --collisions \
+          --tag-probe "$RUNNER_TEMP/tag-probe.txt" \
+          --release-probe "$RUNNER_TEMP/release-probe.txt" \
+          --nuget-probe "$RUNNER_TEMP/nuget-probe.txt"
     - name: Create package
-      run: nuget pack src/Monaco.Template.nuspec -OutputDirectory .
-    - name: Push to NuGet
-      run: dotnet nuget push "Monaco.Template.*.nupkg" --api-key ${{secrets.nuget_api_key}} --source https://api.nuget.org/v3/index.json
+      run: |
+        set -euo pipefail
+        mkdir -p package-out
+        nuget pack src/Monaco.Template.nuspec -OutputDirectory package-out -NonInteractive
+    - name: Hash package
+      run: |
+        set -euo pipefail
+        dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- accept-package \
+          --directory package-out \
+          --nuspec src/Monaco.Template.nuspec \
+          --out "$RUNNER_TEMP/acceptance.json"
+    - name: Install Aspire CLI
+      run: |
+        set -euo pipefail
+        curl -sSL https://aspire.dev/install.sh | bash -s -- --version "13.4.0"
+        export PATH="$HOME/.aspire/bin:$HOME/.dotnet/tools:$PATH"
+        if ! command -v aspire >/dev/null 2>&1; then
+          echo "Aspire CLI 13.4.0 was not installed." >&2
+          exit 1
+        fi
+        dirname "$(command -v aspire)" >> "$GITHUB_PATH"
+        aspire --version | tee "$RUNNER_TEMP/aspire-version.txt"
+    - name: R1 dashboard smoke
+      run: |
+        set -euo pipefail
+        nupkg=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/acceptance.json" --property fullPath)
+        dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- smoke \
+          --repo "$GITHUB_WORKSPACE" \
+          --nupkg "$nupkg" \
+          --version-file "$RUNNER_TEMP/aspire-version.txt" \
+          --evidence "$RUNNER_TEMP/smoke.json" \
+          --loopback "$RUNNER_TEMP/loopback.txt"
+    - name: Run Tier 1
+      id: tier1
+      run: |
+        set +e
+        nupkg=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/acceptance.json" --property fullPath)
+        dotnet run --project eng/Monaco.Eng.Tier1/Monaco.Eng.Tier1.csproj -- --package "$nupkg"
+        code=$?
+        echo "exit=$code" >> "$GITHUB_OUTPUT"
+        exit "$code"
+    - name: Write manifest
+      run: |
+        set -euo pipefail
+        count=$(find package-out -name '*.nupkg' -type f | wc -l)
+        if [ "$count" -eq 1 ]; then
+          repacked=false
+        else
+          repacked=true
+        fi
+        dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- write-manifest \
+          --identity "$RUNNER_TEMP/identity.json" \
+          --acceptance "$RUNNER_TEMP/acceptance.json" \
+          --smoke "$RUNNER_TEMP/smoke.json" \
+          --aspire-version "$RUNNER_TEMP/aspire-version.txt" \
+          --loopback "$RUNNER_TEMP/loopback.txt" \
+          --tier1-exit "${{ steps.tier1.outputs.exit }}" \
+          --repacked "$repacked" \
+          --github-run-id "${{ github.run_id }}" \
+          --github-run-attempt "${{ github.run_attempt }}" \
+          --tier3-run-id "${{ github.run_id }}" \
+          --tier3-run-attempt "${{ github.run_attempt }}" \
+          --output "$GITHUB_WORKSPACE/monaco-release-manifest-v1.json"
+    - name: Write cleanup receipt
+      run: |
+        set -euo pipefail
+        dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- write-receipt \
+          --identity "$RUNNER_TEMP/identity.json" \
+          --run-id "$GITHUB_RUN_ID" \
+          --run-attempt "$GITHUB_RUN_ATTEMPT" \
+          --out "$RUNNER_TEMP/candidate-receipt.json"
+    - name: Push tag
+      run: |
+        set -euo pipefail
+        sha=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/identity.json" --property commitSha)
+        tag=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/identity.json" --property tag)
+        git tag "$tag" "$sha"
+        git push origin "refs/tags/${tag}"
+    - name: Create draft release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        sha=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/identity.json" --property commitSha)
+        tag=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/identity.json" --property tag)
+        nupkg=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/acceptance.json" --property fullPath)
+        gh release create "$tag" --draft --target "$sha" --title "$tag" --notes "Candidate ${sha}" \
+          "$nupkg" "$GITHUB_WORKSPACE/monaco-release-manifest-v1.json"
+    - name: Record draft release
+      run: |
+        set -euo pipefail
+        dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- mark-draft \
+          --receipt "$RUNNER_TEMP/candidate-receipt.json"
+    - name: Check draft assets
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        tag=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/identity.json" --property tag)
+        count=$(gh release view "$tag" --json assets --jq '.assets | length')
+        test "$count" = "2"
+    - name: Cleanup candidate
+      if: failure() || cancelled()
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set +e
+        tag=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/identity.json" --property tag)
+        set +e
+        lines=$(git ls-remote origin "refs/tags/${tag}")
+        tag_code=$?
+        if [ "$tag_code" -ne 0 ]; then
+          printf 'tool-exit: %s\nstate: error\n' "$tag_code" > "$RUNNER_TEMP/cleanup-tag.txt"
+        elif [ -z "$lines" ]; then
+          printf 'tool-exit: 0\nstate: absent\n' > "$RUNNER_TEMP/cleanup-tag.txt"
+        else
+          sha=$(printf '%s\n' "$lines" | awk 'NR==1 { print $1 }')
+          printf 'tool-exit: 0\nstate: present\nname: %s\nsha: %s\n' "$tag" "$sha" > "$RUNNER_TEMP/cleanup-tag.txt"
+        fi
+        view=$(gh release view "$tag" --json isDraft,tagName 2>"$RUNNER_TEMP/cleanup-release.err")
+        release_code=$?
+        if [ "$release_code" -eq 0 ]; then
+          printf '%s' "$view" > "$RUNNER_TEMP/cleanup-release.json"
+          draft=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- print-json --file "$RUNNER_TEMP/cleanup-release.json" --property isDraft)
+          printf 'tool-exit: 0\nstate: present\nis-draft: %s\ntag: %s\n' "$draft" "$tag" > "$RUNNER_TEMP/cleanup-release.txt"
+        elif grep -qi 'not found' "$RUNNER_TEMP/cleanup-release.err"; then
+          printf 'tool-exit: %s\nstate: absent\n' "$release_code" > "$RUNNER_TEMP/cleanup-release.txt"
+        else
+          printf 'tool-exit: %s\nstate: error\n' "$release_code" > "$RUNNER_TEMP/cleanup-release.txt"
+        fi
+        actions=$(dotnet run --project eng/Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj -- cleanup \
+          --receipt "$RUNNER_TEMP/candidate-receipt.json" \
+          --run-id "${{ github.run_id }}" \
+          --run-attempt "${{ github.run_attempt }}" \
+          --tag-probe "$RUNNER_TEMP/cleanup-tag.txt" \
+          --release-probe "$RUNNER_TEMP/cleanup-release.txt")
+        status=$?
+        if [ "$status" -eq 0 ]; then
+          if printf '%s\n' "$actions" | grep -qx 'delete-tag'; then
+            git push origin ":refs/tags/${tag}" || status=1
+          fi
+          if printf '%s\n' "$actions" | grep -qx 'delete-draft'; then
+            gh release delete "$tag" --yes || status=1
+          fi
+        fi
+        exit "$status"
+
+  published:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+    - name: Same-bit publication is not this job
+      run: |
+        echo "Same-bit publication is not in this job."
+        exit 1

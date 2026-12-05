@@ -96,10 +96,31 @@ public static class Tier1Run
 		"T1-17"
 	];
 
-	public static async Task<int> Main()
+	public static bool TrySelectPackage(string[] args, out string packagePath)
+	{
+		packagePath = "";
+		if (args.Length != 2 || !string.Equals(args[0], "--package", StringComparison.Ordinal) || args[1].Length == 0)
+			return false;
+
+		packagePath = args[1];
+		return true;
+	}
+
+	public static async Task<int> Main(string[] args)
 	{
 		var productRoot = FindProductRoot();
-		var result = await ExecuteAsync(Tier1Session.Live(productRoot), CancellationToken.None);
+		Tier1Session session;
+		if (args.Length == 0)
+			session = Tier1Session.Live(productRoot);
+		else if (TrySelectPackage(args, out var packagePath))
+			session = Tier1Session.LiveFromPackage(productRoot, packagePath);
+		else
+		{
+			Console.Error.WriteLine("Usage: Monaco.Eng.Tier1 [--package <nupkg>]");
+			return 1;
+		}
+
+		var result = await ExecuteAsync(session, CancellationToken.None);
 		Console.WriteLine(result.Report);
 		return result.ExitCode;
 	}
@@ -999,6 +1020,19 @@ public sealed class Tier1Session
 			Provision = async (root, invocation, cancellationToken) =>
 						{
 							var harness = await ShapeHarness.ProvisionAsync(root, invocation, cancellationToken);
+							return new HarnessProvision(harness);
+						},
+			DockerAvailable = ProbeDockerAsync
+		};
+
+	public static Tier1Session LiveFromPackage(string productRoot, string packagePath) =>
+		new()
+		{
+			ProductRoot = productRoot,
+			Runner = new LiveCommandRunner(),
+			Provision = async (root, invocation, cancellationToken) =>
+						{
+							var harness = await ShapeHarness.ProvisionFromPackageAsync(root, packagePath, invocation, cancellationToken);
 							return new HarnessProvision(harness);
 						},
 			DockerAvailable = ProbeDockerAsync

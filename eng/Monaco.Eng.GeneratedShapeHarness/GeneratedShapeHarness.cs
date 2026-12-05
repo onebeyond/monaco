@@ -32,6 +32,8 @@ public sealed class GeneratedShape
 	public string CliOutput { get; }
 }
 
+public sealed record SuppliedShapeGeneration(string OutputDirectory, string SolutionPath, string TempRoot, int PackCount);
+
 public sealed class GeneratedShapeHarness : IAsyncDisposable
 {
 	public const string ProvisionRootVariable = "MONACO_TIER1_PROVISION_ROOT";
@@ -462,6 +464,106 @@ public sealed class GeneratedShapeHarness : IAsyncDisposable
 		PackageSha256 = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(PackagePath, cancellationToken))).ToLowerInvariant();
 		Directory.CreateDirectory(HivePath);
 		Console.WriteLine($"[GeneratedShapeHarness] Installing {Path.GetFileName(PackagePath)} into {HivePath}.");
+		await RunAsync("dotnet",
+					   ["new", "install", PackagePath, "--debug:custom-hive", HivePath],
+					   TempRoot,
+					   cancellationToken,
+					   requireSuccess: true);
+		NoteTemplateEngine();
+	}
+
+	public static async Task<GeneratedShapeHarness> ProvisionFromPackageAsync(string productRoot,
+																			 string packagePath,
+																			 string protocolInvocation,
+																			 CancellationToken cancellationToken)
+	{
+		RejectSuppliedPackage(packagePath);
+		var harness = Create(productRoot, protocolInvocation);
+		var transferred = false;
+		try
+		{
+			await harness.InstallSuppliedPackageAsync(packagePath, cancellationToken);
+			foreach (var definition in ShapeCatalog.All)
+			{
+				cancellationToken.ThrowIfCancellationRequested();
+				await harness.GenerateAsync(definition.Id,
+										   definition.Id,
+										   definition.Arguments,
+										   definition.Options,
+										   cancellationToken);
+			}
+
+			harness._provisioned = harness._shapes.ToArray();
+			harness.NoteTemplateEngine();
+			transferred = true;
+			return harness;
+		}
+		finally
+		{
+			if (!transferred)
+				await harness.DisposeAsync();
+		}
+	}
+
+	public static async Task<SuppliedShapeGeneration> InstallAndGenerateShapeAsync(string productRoot,
+																				  string packagePath,
+																				  string shapeId,
+																				  CancellationToken cancellationToken)
+	{
+		RejectSuppliedPackage(packagePath);
+		var definition = ShapeCatalog.All.FirstOrDefault(shape => string.Equals(shape.Id, shapeId, StringComparison.Ordinal));
+		if (definition is null)
+			throw new InvalidOperationException($"Shape '{shapeId}' is not in the catalog.");
+
+		var harness = Create(productRoot, "release-candidate");
+		var transferred = false;
+		try
+		{
+			await harness.InstallSuppliedPackageAsync(packagePath, cancellationToken);
+			var shape = await harness.GenerateAsync(definition.Id,
+												   definition.Id,
+												   definition.Arguments,
+												   definition.Options,
+												   cancellationToken);
+			harness._provisioned = harness._shapes.ToArray();
+			harness._deleteOnDispose = false;
+			transferred = true;
+			return new(shape.OutputDirectory, shape.SolutionPath, harness.TempRoot, harness.PackCount);
+		}
+		finally
+		{
+			if (!transferred)
+				await harness.DisposeAsync();
+		}
+	}
+
+	public static void RejectSuppliedPackage(string packagePath)
+	{
+		if (string.IsNullOrWhiteSpace(packagePath) || !File.Exists(packagePath))
+			throw new FileNotFoundException("The supplied nupkg does not exist.", packagePath);
+
+		if (packagePath.EndsWith(".snupkg", StringComparison.OrdinalIgnoreCase))
+			throw new InvalidOperationException($"A symbols package cannot be installed: '{packagePath}'.");
+
+		if (!packagePath.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase))
+			throw new InvalidOperationException($"Expected a .nupkg, found '{packagePath}'.");
+	}
+
+	private async Task InstallSuppliedPackageAsync(string packagePath, CancellationToken cancellationToken)
+	{
+		RejectSuppliedPackage(packagePath);
+		PackagePath = Path.GetFullPath(packagePath);
+		var fileName = Path.GetFileNameWithoutExtension(PackagePath);
+		var prefix = PackageIdentity + ".";
+		if (!fileName.StartsWith(prefix, StringComparison.Ordinal) || fileName.Length == prefix.Length)
+			throw new InvalidOperationException($"Could not read the package version from '{fileName}'.");
+
+		PackageId = PackageIdentity;
+		PackageVersion = fileName[prefix.Length..];
+		PackageSha256 = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(PackagePath, cancellationToken))).ToLowerInvariant();
+		Directory.CreateDirectory(HivePath);
+		Console.WriteLine($"[GeneratedShapeHarness] Installing supplied {Path.GetFileName(PackagePath)} into {HivePath}.");
+		// Own copy of the hive install. Sharing it with PackAndInstallAsync would let this path pack.
 		await RunAsync("dotnet",
 					   ["new", "install", PackagePath, "--debug:custom-hive", HivePath],
 					   TempRoot,
