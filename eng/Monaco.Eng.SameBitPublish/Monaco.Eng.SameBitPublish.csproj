@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<TargetFramework>net10.0</TargetFramework>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<IsPackable>false</IsPackable>
+		<IsTestProject>false</IsTestProject>
+		<RootNamespace>Monaco.Eng.SameBitPublish</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<Using Remove="System.Net.Http" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<Compile Include="..\Monaco.Eng.ReleaseCandidate\ReleaseCandidateEngine.cs" Link="ReleaseCandidateEngine.cs" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<PackageReference Include="NuGet.Packaging" Version="8.0.0" />
+		<PackageReference Include="System.Security.Cryptography.Pkcs" Version="8.0.2" />
+	</ItemGroup>
+
+</Project>

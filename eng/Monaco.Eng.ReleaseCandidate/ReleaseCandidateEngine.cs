@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -22,6 +23,19 @@ public sealed record TagProbe(CollisionKind Kind, string Name, string Sha = "");
 public sealed record ReleaseProbe(CollisionKind Kind, bool IsDraft, string Tag);
 
 public sealed record NuGetProbe(CollisionKind Kind, int? StatusCode);
+
+public sealed record PublicationTagProbe(int ToolExit, string Name, string ObjectType, string Sha);
+
+public sealed record WorkflowRunProbe(int ToolExit,
+									   string RunId,
+									   string RunAttempt,
+									   string Workflow,
+									   string Event,
+									   string Conclusion,
+									   string HeadSha,
+									   string RecordedPackageId,
+									   string RecordedPackageVersion,
+									   string RecordedNupkgSha256);
 
 public sealed record PackageIdentity(string CommitSha, string PackageId, string PackageVersion, string NugetVersion, string Tag, string RefName);
 
@@ -63,6 +77,18 @@ public static class ReleaseCandidateEngine
 {
 	public const string PackageId = "Monaco.Template";
 	public const string ManifestFileName = "monaco-release-manifest-v1.json";
+	public const string DecisionPush = "push";
+	public const string DecisionAccepted = "accepted";
+	public const string DecisionPoll = "poll";
+	public const string DecisionReconcile = "reconcile";
+	public const string DecisionReject = "reject";
+	public const string PublicationPhaseBefore = "before";
+	public const string PublicationPhaseAfter = "after";
+	public const int PublicationAttemptLimit = 5;
+	public const string ReleaseWorkflowPath = ".github/workflows/release.yml";
+	public const string WorkflowDispatchEvent = "workflow_dispatch";
+	public const string SuccessConclusion = "success";
+	public const string CommitObjectType = "commit";
 	public const string DashboardCommand = "aspire dashboard run --otlp-grpc-url http://localhost:4317";
 	public const string AspireVersion = "13.4.0";
 	public const bool CandidateContentsWrite = true;
@@ -1072,6 +1098,194 @@ public static class ReleaseCandidateEngine
 		}
 
 		return true;
+	}
+
+	public static bool TryReadCheckedManifest(ReadOnlySpan<byte> utf8, out ReleaseManifest manifest, out string error)
+	{
+		if (!TryParseManifest(utf8, out manifest, out error))
+			return false;
+
+		if (!string.Equals(manifest.PackageVersion, NormalizeNuGetVersion(manifest.PackageVersion), StringComparison.Ordinal))
+		{
+			error = "packageVersion";
+			manifest = new(0, "", "", "", "", "", "", 0, "", 0);
+			return false;
+		}
+
+		return true;
+	}
+
+	public static PublicationTagProbe ParsePublicationTagProbe(string text) =>
+		ParseProbe(text, static map =>
+						{
+							if (!int.TryParse(Value(map, "tool-exit"), out var toolExit))
+								return new PublicationTagProbe(-1, "", "", "");
+
+							return new PublicationTagProbe(toolExit,
+														   Value(map, "name") ?? "",
+														   Value(map, "object-type") ?? "",
+														   Value(map, "sha") ?? "");
+						});
+
+	public static WorkflowRunProbe ParseWorkflowRunProbe(string text) =>
+		ParseProbe(text, static map =>
+						{
+							if (!int.TryParse(Value(map, "tool-exit"), out var toolExit))
+								return new WorkflowRunProbe(-1, "", "", "", "", "", "", "", "", "");
+
+							return new WorkflowRunProbe(toolExit,
+														Value(map, "run-id") ?? "",
+														Value(map, "run-attempt") ?? "",
+														Value(map, "workflow") ?? "",
+														Value(map, "event") ?? "",
+														Value(map, "conclusion") ?? "",
+														Value(map, "head-sha") ?? "",
+														Value(map, "recorded-package-id") ?? "",
+														Value(map, "recorded-package-version") ?? "",
+														Value(map, "recorded-nupkg-sha256") ?? "");
+						});
+
+	public static string DecidePublication(ReadOnlySpan<byte> manifestUtf8,
+										   string packageDirectory,
+										   string assetNames,
+										   string tagProbe,
+										   string candidateRunProbe,
+										   string tier3RunProbe,
+										   string nugetProbe,
+										   string phase,
+										   int attempt,
+										   string? uploadedContentHash = null,
+										   string? servedContentHash = null)
+	{
+		if (!TryReadCheckedManifest(manifestUtf8, out var manifest, out _))
+			return DecisionReject;
+
+		if (!AssetsMatch(assetNames, manifest.NupkgFileName) ||
+			!TagMatches(ParsePublicationTagProbe(tagProbe), manifest) ||
+			!RunAgrees(ParseWorkflowRunProbe(candidateRunProbe), manifest, manifest.GithubRunId, manifest.GithubRunAttempt) ||
+			!RunAgrees(ParseWorkflowRunProbe(tier3RunProbe), manifest, manifest.Tier3RunId, manifest.Tier3RunAttempt) ||
+			!IdentityMatches(packageDirectory, manifest))
+			return DecisionReject;
+
+		var nuget = ParseNuGetProbe(nugetProbe);
+		if (string.Equals(phase, PublicationPhaseBefore, StringComparison.Ordinal))
+			return DecideBeforePush(nuget, attempt);
+
+		if (string.Equals(phase, PublicationPhaseAfter, StringComparison.Ordinal))
+			return DecideAfterPush(nuget, attempt, uploadedContentHash, servedContentHash);
+
+		return DecisionReject;
+	}
+
+	public static string DecidePublicationFromPaths(string manifestPath,
+													string packageDirectory,
+													string assetNamesPath,
+													string tagProbePath,
+													string candidateRunProbePath,
+													string tier3RunProbePath,
+													string nugetProbePath,
+													string phase,
+													int attempt,
+													string? uploadedContentHash = null,
+													string? servedContentHash = null) =>
+		DecidePublication(File.ReadAllBytes(manifestPath),
+						  packageDirectory,
+						  File.ReadAllText(assetNamesPath),
+						  File.ReadAllText(tagProbePath),
+						  File.ReadAllText(candidateRunProbePath),
+						  File.ReadAllText(tier3RunProbePath),
+						  File.ReadAllText(nugetProbePath),
+						  phase,
+						  attempt,
+						  uploadedContentHash,
+						  servedContentHash);
+
+	private static string DecideBeforePush(NuGetProbe nuget, int attempt)
+	{
+		if (attempt < 1)
+			return DecisionReject;
+
+		return nuget.Kind switch
+		{
+			CollisionKind.Absent => DecisionPush,
+			CollisionKind.Present => DecisionReject,
+			CollisionKind.Reserved => DecisionReject,
+			CollisionKind.Ambiguous => attempt >= PublicationAttemptLimit ? DecisionReconcile : DecisionPoll,
+			_ => DecisionReject
+		};
+	}
+
+	private static string DecideAfterPush(NuGetProbe nuget, int attempt, string? uploadedContentHash, string? servedContentHash)
+	{
+		if (attempt < 1)
+			return DecisionReject;
+
+		if (nuget.Kind == CollisionKind.Present)
+		{
+			if (!string.IsNullOrEmpty(uploadedContentHash) &&
+				string.Equals(uploadedContentHash, servedContentHash, StringComparison.Ordinal))
+				return DecisionAccepted;
+
+			return DecisionReconcile;
+		}
+
+		return attempt >= PublicationAttemptLimit ? DecisionReconcile : DecisionPoll;
+	}
+
+	private static bool AssetsMatch(string assetNames, string nupkgFileName)
+	{
+		var names = new List<string>();
+		foreach (var raw in assetNames.Split(['\r', '\n']))
+		{
+			var line = raw.Trim();
+			if (line.Length == 0)
+				continue;
+
+			names.Add(line);
+		}
+
+		if (names.Count != 2)
+			return false;
+
+		var set = new HashSet<string>(names, StringComparer.Ordinal);
+		return set.Count == 2 && set.Contains(ManifestFileName) && set.Contains(nupkgFileName);
+	}
+
+	private static bool TagMatches(PublicationTagProbe probe, ReleaseManifest manifest) =>
+		probe.ToolExit == 0 &&
+		string.Equals(probe.Name, "v" + manifest.PackageVersion, StringComparison.Ordinal) &&
+		string.Equals(probe.ObjectType, CommitObjectType, StringComparison.Ordinal) &&
+		string.Equals(probe.Sha, manifest.CommitSha, StringComparison.Ordinal);
+
+	private static bool RunAgrees(WorkflowRunProbe probe, ReleaseManifest manifest, string runId, int runAttempt)
+	{
+		if (probe.ToolExit != 0 ||
+			!string.Equals(probe.RunId, runId, StringComparison.Ordinal) ||
+			!IsCanonicalRunId(probe.RunId) ||
+			!IsCanonicalRunId(probe.RunAttempt))
+			return false;
+
+		if (!int.TryParse(probe.RunAttempt, NumberStyles.None, CultureInfo.InvariantCulture, out var attempt) ||
+			attempt != runAttempt ||
+			!string.Equals(probe.RunAttempt, runAttempt.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
+			return false;
+
+		return string.Equals(probe.Workflow, ReleaseWorkflowPath, StringComparison.Ordinal) &&
+			   string.Equals(probe.Event, WorkflowDispatchEvent, StringComparison.Ordinal) &&
+			   string.Equals(probe.Conclusion, SuccessConclusion, StringComparison.Ordinal) &&
+			   string.Equals(probe.HeadSha, manifest.CommitSha, StringComparison.Ordinal) &&
+			   string.Equals(probe.RecordedPackageId, manifest.PackageId, StringComparison.Ordinal) &&
+			   string.Equals(probe.RecordedPackageVersion, manifest.PackageVersion, StringComparison.Ordinal) &&
+			   string.Equals(probe.RecordedNupkgSha256, manifest.NupkgSha256, StringComparison.Ordinal);
+	}
+
+	private static bool IdentityMatches(string directory, ReleaseManifest manifest)
+	{
+		if (!TryAcceptPackageDirectory(directory, manifest.PackageId, manifest.PackageVersion, out var acceptance, out _))
+			return false;
+
+		return string.Equals(acceptance.FileName, manifest.NupkgFileName, StringComparison.Ordinal) &&
+			   string.Equals(acceptance.Sha256, manifest.NupkgSha256, StringComparison.Ordinal);
 	}
 
 	private static bool TryCapture(string name, ref Utf8JsonReader reader, out JsonToken captured, out string error)

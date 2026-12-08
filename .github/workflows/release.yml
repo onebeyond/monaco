@@ -257,11 +257,246 @@ jobs:
   published:
     if: github.event_name == 'release'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 40
+    concurrency:
+      group: monaco-template-release
+      cancel-in-progress: false
     permissions:
       contents: read
+      actions: read
+    env:
+      DOTNET_NOLOGO: 1
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      NUGET_CERT_REVOCATION_MODE: offline
     steps:
-    - name: Same-bit publication is not this job
+    - name: Setup .NET SDK
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.x
+    - name: Download release assets
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT_TAG: ${{ github.event.release.tag_name }}
+        TOOL_SHA: ${{ github.sha }}
       run: |
-        echo "Same-bit publication is not in this job."
+        set -euo pipefail
+        root="$RUNNER_TEMP/publisher"
+        mkdir -p "$root/Monaco.Eng.SameBitPublish" "$root/Monaco.Eng.ReleaseCandidate" "$RUNNER_TEMP/assets"
+        fetch() {
+          gh api -H "Accept: application/vnd.github.raw" "/repos/${GITHUB_REPOSITORY}/contents/${1}?ref=${TOOL_SHA}" > "$2"
+        }
+        fetch "eng/Monaco.Eng.SameBitPublish/Monaco.Eng.SameBitPublish.csproj" "$root/Monaco.Eng.SameBitPublish/Monaco.Eng.SameBitPublish.csproj"
+        fetch "eng/Monaco.Eng.SameBitPublish/Program.cs" "$root/Monaco.Eng.SameBitPublish/Program.cs"
+        fetch "eng/Monaco.Eng.ReleaseCandidate/ReleaseCandidateEngine.cs" "$root/Monaco.Eng.ReleaseCandidate/ReleaseCandidateEngine.cs"
+        gh release download "$EVENT_TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/assets" --clobber
+        gh release view "$EVENT_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/asset-names.txt"
+    - name: Record tag and runs
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT_TAG: ${{ github.event.release.tag_name }}
+      run: |
+        set -euo pipefail
+        tool="$RUNNER_TEMP/publisher/Monaco.Eng.SameBitPublish/Monaco.Eng.SameBitPublish.csproj"
+        manifest="$RUNNER_TEMP/assets/monaco-release-manifest-v1.json"
+        field() {
+          dotnet run --project "$tool" -- manifest-field --manifest "$manifest" --property "$1"
+        }
+        if ! version=$(field packageVersion); then
+          exit 1
+        fi
+        if ! commit=$(field commitSha); then
+          exit 1
+        fi
+        if ! run_id=$(field githubRunId); then
+          exit 1
+        fi
+        if ! run_attempt=$(field githubRunAttempt); then
+          exit 1
+        fi
+        if ! tier3_id=$(field tier3RunId); then
+          exit 1
+        fi
+        if ! tier3_attempt=$(field tier3RunAttempt); then
+          exit 1
+        fi
+        if ! package_id=$(field packageId); then
+          exit 1
+        fi
+        if ! package_hash=$(field nupkgSha256); then
+          exit 1
+        fi
+        printf '%s\n' "$version" > "$RUNNER_TEMP/package-version.txt"
+        printf '%s\n' "$commit" > "$RUNNER_TEMP/commit-sha.txt"
+        printf '%s\n' "$package_id" > "$RUNNER_TEMP/package-id.txt"
+        printf '%s\n' "$package_hash" > "$RUNNER_TEMP/package-hash.txt"
+        expected_tag="v${version}"
+        if [ "$EVENT_TAG" != "$expected_tag" ]; then
+          printf 'tool-exit: 0\nname: %s\nobject-type: reject\nsha:\n' "$EVENT_TAG" > "$RUNNER_TEMP/tag-probe.txt"
+        else
+          set +e
+          ref_json=$(gh api "/repos/${GITHUB_REPOSITORY}/git/ref/tags/${expected_tag}" 2>"$RUNNER_TEMP/tag.err")
+          ref_code=$?
+          set -e
+          if [ "$ref_code" -ne 0 ]; then
+            printf 'tool-exit: %s\nname: %s\nobject-type:\nsha:\n' "$ref_code" "$expected_tag" > "$RUNNER_TEMP/tag-probe.txt"
+          else
+            object_type=$(printf '%s' "$ref_json" | jq -r '.object.type // empty')
+            object_sha=$(printf '%s' "$ref_json" | jq -r '.object.sha // empty')
+            printf 'tool-exit: 0\nname: %s\nobject-type: %s\nsha: %s\n' "$expected_tag" "$object_type" "$object_sha" > "$RUNNER_TEMP/tag-probe.txt"
+          fi
+        fi
+        write_run_probe() {
+          local id="$1"
+          local attempt="$2"
+          local out="$3"
+          set +e
+          api=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${id}/attempts/${attempt}" 2>"$RUNNER_TEMP/run.err")
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ]; then
+            printf 'tool-exit: %s\nrun-id: %s\nrun-attempt: %s\nworkflow:\nevent:\nconclusion:\nhead-sha:\nrecorded-package-id:\nrecorded-package-version:\nrecorded-nupkg-sha256:\n' "$code" "$id" "$attempt" > "$out"
+            return
+          fi
+          local path event conclusion head got_attempt rec_id rec_ver rec_hash
+          path=$(printf '%s' "$api" | jq -r '.path // empty')
+          event=$(printf '%s' "$api" | jq -r '.event // empty')
+          conclusion=$(printf '%s' "$api" | jq -r '.conclusion // empty')
+          head=$(printf '%s' "$api" | jq -r '.head_sha // empty')
+          got_attempt=$(printf '%s' "$api" | jq -r '.run_attempt // empty')
+          rec_id=""
+          rec_ver=""
+          rec_hash=""
+          if [ "$path" = ".github/workflows/release.yml" ] && \
+             [ "$event" = "workflow_dispatch" ] && \
+             [ "$conclusion" = "success" ] && \
+             [ "$got_attempt" = "$attempt" ] && \
+             [ "$head" = "$commit" ]; then
+            rec_id="$package_id"
+            rec_ver="$version"
+            rec_hash="$package_hash"
+          fi
+          printf 'tool-exit: 0\nrun-id: %s\nrun-attempt: %s\nworkflow: %s\nevent: %s\nconclusion: %s\nhead-sha: %s\nrecorded-package-id: %s\nrecorded-package-version: %s\nrecorded-nupkg-sha256: %s\n' \
+            "$id" "$got_attempt" "$path" "$event" "$conclusion" "$head" "$rec_id" "$rec_ver" "$rec_hash" > "$out"
+        }
+        write_run_probe "$run_id" "$run_attempt" "$RUNNER_TEMP/run-probe.txt"
+        write_run_probe "$tier3_id" "$tier3_attempt" "$RUNNER_TEMP/tier3-probe.txt"
+    - name: Decide publication
+      run: |
+        set -euo pipefail
+        tool="$RUNNER_TEMP/publisher/Monaco.Eng.SameBitPublish/Monaco.Eng.SameBitPublish.csproj"
+        manifest="$RUNNER_TEMP/assets/monaco-release-manifest-v1.json"
+        if ! version=$(dotnet run --project "$tool" -- manifest-field --manifest "$manifest" --property packageVersion); then
+          exit 1
+        fi
+        url="https://api.nuget.org/v3-flatcontainer/monaco.template/${version}/monaco.template.${version}.nupkg"
+        attempt=1
+        while [ "$attempt" -le 5 ]; do
+          set +e
+          status=$(curl -sS --max-time 60 -o /dev/null -w "%{http_code}" "$url")
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ]; then
+            printf 'tool-exit: %s\nhttp-status:\n' "$code" > "$RUNNER_TEMP/nuget-probe.txt"
+          else
+            printf 'tool-exit: 0\nhttp-status: %s\n' "$status" > "$RUNNER_TEMP/nuget-probe.txt"
+          fi
+          set +e
+          raw=$(dotnet run --project "$tool" -- publish \
+            --manifest "$manifest" \
+            --directory "$RUNNER_TEMP/assets" \
+            --assets "$RUNNER_TEMP/asset-names.txt" \
+            --tag-probe "$RUNNER_TEMP/tag-probe.txt" \
+            --run-probe "$RUNNER_TEMP/run-probe.txt" \
+            --tier3-probe "$RUNNER_TEMP/tier3-probe.txt" \
+            --nuget-probe "$RUNNER_TEMP/nuget-probe.txt" \
+            --phase before \
+            --attempt "$attempt")
+          status_code=$?
+          set -e
+          decision=$(printf '%s\n' "$raw" | awk 'NF { line=$0 } END { print line }')
+          if [ "$decision" = "push" ] && [ "$status_code" -eq 0 ]; then
+            exit 0
+          fi
+          if [ "$decision" != "poll" ] || [ "$attempt" -ge 5 ]; then
+            exit 1
+          fi
+          attempt=$((attempt + 1))
+          sleep 60
+        done
+        exit 1
+    - name: Push package
+      env:
+        NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+      run: |
+        set -euo pipefail
+        tool="$RUNNER_TEMP/publisher/Monaco.Eng.SameBitPublish/Monaco.Eng.SameBitPublish.csproj"
+        manifest="$RUNNER_TEMP/assets/monaco-release-manifest-v1.json"
+        if ! name=$(dotnet run --project "$tool" -- manifest-field --manifest "$manifest" --property nupkgFileName); then
+          exit 1
+        fi
+        if [ "$name" != "$(basename -- "$name")" ] || printf '%s' "$name" | grep -q '\.\.'; then
+          exit 1
+        fi
+        dotnet nuget push "$RUNNER_TEMP/assets/$name" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+    - name: Confirm registry
+      run: |
+        set -euo pipefail
+        tool="$RUNNER_TEMP/publisher/Monaco.Eng.SameBitPublish/Monaco.Eng.SameBitPublish.csproj"
+        manifest="$RUNNER_TEMP/assets/monaco-release-manifest-v1.json"
+        if ! version=$(dotnet run --project "$tool" -- manifest-field --manifest "$manifest" --property packageVersion); then
+          exit 1
+        fi
+        if ! name=$(dotnet run --project "$tool" -- manifest-field --manifest "$manifest" --property nupkgFileName); then
+          exit 1
+        fi
+        if [ "$name" != "$(basename -- "$name")" ] || printf '%s' "$name" | grep -q '\.\.'; then
+          exit 1
+        fi
+        uploaded="$RUNNER_TEMP/assets/$name"
+        if ! uploaded_hash=$(dotnet run --project "$tool" -- content-hash --nupkg "$uploaded"); then
+          exit 1
+        fi
+        url="https://api.nuget.org/v3-flatcontainer/monaco.template/${version}/monaco.template.${version}.nupkg"
+        attempt=1
+        while [ "$attempt" -le 5 ]; do
+          set +e
+          status=$(curl -sS --max-time 60 -o "$RUNNER_TEMP/served.nupkg" -w "%{http_code}" "$url")
+          code=$?
+          set -e
+          served_hash=""
+          if [ "$code" -ne 0 ]; then
+            printf 'tool-exit: %s\nhttp-status:\n' "$code" > "$RUNNER_TEMP/nuget-probe.txt"
+          else
+            printf 'tool-exit: 0\nhttp-status: %s\n' "$status" > "$RUNNER_TEMP/nuget-probe.txt"
+            if [ "$status" = "200" ]; then
+              if ! served_hash=$(dotnet run --project "$tool" -- content-hash --nupkg "$RUNNER_TEMP/served.nupkg"); then
+                exit 1
+              fi
+            fi
+          fi
+          set +e
+          raw=$(dotnet run --project "$tool" -- publish \
+            --manifest "$manifest" \
+            --directory "$RUNNER_TEMP/assets" \
+            --assets "$RUNNER_TEMP/asset-names.txt" \
+            --tag-probe "$RUNNER_TEMP/tag-probe.txt" \
+            --run-probe "$RUNNER_TEMP/run-probe.txt" \
+            --tier3-probe "$RUNNER_TEMP/tier3-probe.txt" \
+            --nuget-probe "$RUNNER_TEMP/nuget-probe.txt" \
+            --phase after \
+            --attempt "$attempt" \
+            --content-hash "$uploaded_hash" \
+            --served-content-hash "$served_hash")
+          status_code=$?
+          set -e
+          decision=$(printf '%s\n' "$raw" | awk 'NF { line=$0 } END { print line }')
+          if [ "$decision" = "accepted" ] && [ "$status_code" -eq 0 ]; then
+            exit 0
+          fi
+          if [ "$decision" != "poll" ] || [ "$attempt" -ge 5 ]; then
+            exit 1
+          fi
+          attempt=$((attempt + 1))
+          sleep 60
+        done
         exit 1

@@ -3,6 +3,7 @@
   <Project Path="Monaco.Eng.Characterization.Tests/Monaco.Eng.Characterization.Tests.csproj" />
   <Project Path="Monaco.Eng.ReleaseCandidate/Monaco.Eng.ReleaseCandidate.csproj" />
   <Project Path="Monaco.Eng.ReleaseCandidate.Tests/Monaco.Eng.ReleaseCandidate.Tests.csproj" />
+  <Project Path="Monaco.Eng.SameBitPublish/Monaco.Eng.SameBitPublish.csproj" />
   <Project Path="Monaco.Eng.FaultOtlpReceiver/Monaco.Eng.FaultOtlpReceiver.csproj" />
   <Project Path="Monaco.Eng.GeneratedShapeHarness/Monaco.Eng.GeneratedShapeHarness.csproj" />
   <Project Path="Monaco.Eng.RuntimeShapeVerification/Monaco.Eng.RuntimeShapeVerification.csproj" />

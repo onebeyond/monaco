@@ -1,10 +1,17 @@
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
 using AwesomeAssertions;
 using Monaco.Eng.Tier1;
+using NuGet.Common;
+using NuGet.Packaging;
+using NuGet.Packaging.Signing;
+using NuGet.Versioning;
 using Xunit;
 
 namespace Monaco.Eng.ReleaseCandidate.Tests;
@@ -328,7 +335,7 @@ public sealed class ReleaseCandidateEngineTests
 		}
 	}
 
-	[Fact(DisplayName = "A published event does not pack or push, and the candidate steps stay in order")]
+	[Fact(DisplayName = "The published job pushes after the decision and the candidate steps stay in order")]
 	public void Workflow_CandidateOrderAndPublishedJobFailsClosed()
 	{
 		var release = File.ReadAllText(FindRepoFile(Path.Combine(".github", "workflows", "release.yml")));
@@ -377,12 +384,67 @@ public sealed class ReleaseCandidateEngineTests
 		IndexOf(names, "Create draft release").Should().BeLessThan(IndexOf(names, "Record draft release"));
 		IndexOf(names, "Record draft release").Should().BeLessThan(IndexOf(names, "Check draft assets"));
 
-		published.Should().Contain("Same-bit publication is not in this job.");
+		var publishedNames = StepNames(published);
+		var publishedOrder = new[]
+		{
+			"Setup .NET SDK",
+			"Download release assets",
+			"Record tag and runs",
+			"Decide publication",
+			"Push package",
+			"Confirm registry"
+		};
+		index = -1;
+		foreach (var name in publishedOrder)
+		{
+			var found = publishedNames.IndexOf(name);
+			found.Should().BeGreaterThan(index);
+			index = found;
+		}
+
+		published.Should().Contain("ubuntu-24.04");
+		published.Should().Contain("timeout-minutes: 40");
 		published.Should().Contain("contents: read");
+		published.Should().Contain("actions: read");
+		published.Should().Contain("group: monaco-template-release");
+		published.Should().Contain("cancel-in-progress: false");
+		published.Should().Contain("github.sha");
+		published.Should().Contain("manifest-field");
+		published.Should().Contain("https://api.nuget.org/v3/index.json");
+		published.Should().Contain("https://api.nuget.org/v3-flatcontainer/monaco.template/");
+		published.Should().Contain("--max-time 60");
+		published.Should().Contain("sleep 60");
 		published.Should().NotContain("actions/checkout");
 		published.Should().NotContain("nuget pack");
-		published.Should().NotContain("dotnet nuget push");
-		release.Should().NotContain("dotnet nuget push");
+		published.Should().NotContain("dotnet pack");
+		published.Should().NotContain("--skip-duplicate");
+		published.Should().Contain("dotnet nuget push");
+
+		var recordAt = published.IndexOf("- name: Record tag and runs", StringComparison.Ordinal);
+		var decideAt = published.IndexOf("- name: Decide publication", StringComparison.Ordinal);
+		var pushAt = published.IndexOf("- name: Push package", StringComparison.Ordinal);
+		var confirmAt = published.IndexOf("- name: Confirm registry", StringComparison.Ordinal);
+		var recordBody = published[recordAt..decideAt];
+		var decideBody = published[decideAt..pushAt];
+		var pushBody = published[pushAt..confirmAt];
+		var confirmBody = published[confirmAt..];
+		recordBody.IndexOf("manifest-field", StringComparison.Ordinal).Should().BeLessThan(recordBody.IndexOf("gh api", StringComparison.Ordinal));
+		recordBody.Should().NotContain("curl");
+		decideBody.IndexOf("manifest-field", StringComparison.Ordinal).Should().BeLessThan(decideBody.IndexOf("curl ", StringComparison.Ordinal));
+		decideBody.Should().Contain("--phase before");
+		decideBody.Should().NotContain("dotnet nuget push");
+		decideBody.Should().NotContain("NUGET_API_KEY");
+		pushBody.Should().Contain("dotnet nuget push");
+		pushBody.Should().Contain("secrets.NUGET_API_KEY");
+		pushBody.Should().Contain("https://api.nuget.org/v3/index.json");
+		pushBody.Should().NotContain("--skip-duplicate");
+		confirmBody.Should().Contain("--phase after");
+		confirmBody.Should().Contain("content-hash");
+		confirmBody.Should().Contain("sleep 60");
+		confirmBody.Should().NotContain("dotnet nuget push");
+		confirmBody.Should().NotContain("NUGET_API_KEY");
+		candidate.Should().NotContain("dotnet nuget push");
+		candidate.Should().NotContain("NUGET_API_KEY");
 		release.Should().NotContain("observability-characterization");
 		release.Should().NotContain("nuget_api_key");
 
@@ -490,6 +552,329 @@ public sealed class ReleaseCandidateEngineTests
 			File.WriteAllText(smoke, Evidence("13.4.0", companyStatus: 500));
 			ReleaseCandidateRun.Execute([.. args]).Should().Be(1);
 			File.Exists(manifest).Should().BeFalse();
+		}
+		finally
+		{
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
+	[Fact(DisplayName = "Publication accepts exactly the manifest and its nupkg")]
+	public void Publication_AssetsAcceptTheExactPair()
+	{
+		var root = Temp();
+		try
+		{
+			var ready = ReadyRelease(root);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1).Should().Be(ReleaseCandidateEngine.DecisionPush);
+			var swapped = ready.FileName + "\n" + ReleaseCandidateEngine.ManifestFileName + "\n";
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, assets: swapped).Should().Be(ReleaseCandidateEngine.DecisionPush);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, assets: ReleaseCandidateEngine.ManifestFileName + "\n").Should().Be(ReleaseCandidateEngine.DecisionReject);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, assets: ready.Assets + "notes.txt\n").Should().Be(ReleaseCandidateEngine.DecisionReject);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, assets: ReleaseCandidateEngine.ManifestFileName + "\nOther.1.0.0.nupkg\n").Should().Be(ReleaseCandidateEngine.DecisionReject);
+		}
+		finally
+		{
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
+	[Fact(DisplayName = "Publication rejects a manifest the closed parser rejects")]
+	public void Publication_ManifestRejectsClosedFailures()
+	{
+		var root = Temp();
+		try
+		{
+			var ready = ReadyRelease(root);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1).Should().Be(ReleaseCandidateEngine.DecisionPush);
+			var bytes = ready.Manifest;
+			RejectPublication(root, ready, With(bytes, "\"schemaVersion\": 1", "\"schemaVersion\": 1, \"schemaVersion\": 1"));
+			RejectPublication(root, ready, Encoding.UTF8.GetBytes("{\"schemaVersion\":1}"));
+			RejectPublication(root, ready, With(bytes, "\"packageVersion\": \"2.8.0\"", "\"packageVersion\": \"2.8.0\", \"note\": \"x\""));
+			RejectPublication(root, ready, With(bytes, "\"commitSha\": \"" + Sha + "\"", "\"commitSha\": null"));
+			var bom = new byte[bytes.Length + 3];
+			bom[0] = 0xEF;
+			bom[1] = 0xBB;
+			bom[2] = 0xBF;
+			bytes.CopyTo(bom, 3);
+			RejectPublication(root, ready, bom);
+			RejectPublication(root, ready, With(bytes, "\"packageVersion\": \"2.8.0\"", "\"packageVersion\": \"2.8\""));
+			RejectPublication(root, ready, With(bytes, "\"githubRunId\": \"1234567890\"", "\"githubRunId\": \"0123456789\""));
+			var prerelease = Written("2.8.0-RC.1");
+			ReleaseCandidateEngine.TryParseManifest(prerelease, out _, out _).Should().BeTrue();
+			RejectPublication(root, ready, prerelease);
+			var metadata = Written("2.8.0+build");
+			ReleaseCandidateEngine.TryParseManifest(metadata, out _, out _).Should().BeTrue();
+			RejectPublication(root, ready, metadata);
+		}
+		finally
+		{
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
+	[Fact(DisplayName = "Publication accepts the same run or a separate Tier 3 run")]
+	public void Publication_RunsAcceptSameOrSeparateTier3()
+	{
+		var root = Temp();
+		try
+		{
+			var ready = ReadyRelease(root);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1).Should().Be(ReleaseCandidateEngine.DecisionPush);
+			var separate = ReadyRelease(root, "1234567891", 2);
+			Decide(root, separate, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1).Should().Be(ReleaseCandidateEngine.DecisionPush);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, run: RunText("1234567890", 1, ready.Hash, conclusion: "failure")).Should().Be(ReleaseCandidateEngine.DecisionReject);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, run: RunText("1234567890", 1, ready.Hash, ev: "push")).Should().Be(ReleaseCandidateEngine.DecisionReject);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, run: RunText("1234567890", 1, ready.Hash, workflow: ".github/workflows/other.yml")).Should().Be(ReleaseCandidateEngine.DecisionReject);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, run: RunText("1234567890", 1, ready.Hash, sha: OtherSha)).Should().Be(ReleaseCandidateEngine.DecisionReject);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, run: RunText("1234567890", 2, ready.Hash)).Should().Be(ReleaseCandidateEngine.DecisionReject);
+			Decide(root, separate, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, tier3: RunText("1234567891", 1, separate.Hash)).Should().Be(ReleaseCandidateEngine.DecisionReject);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, run: RunText("1234567890", 1, new string('a', 64))).Should().Be(ReleaseCandidateEngine.DecisionReject);
+		}
+		finally
+		{
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
+	[Fact(DisplayName = "Publication accepts only a commit tag at the manifest SHA")]
+	public void Publication_TagRequiresACommitObject()
+	{
+		var root = Temp();
+		try
+		{
+			var ready = ReadyRelease(root);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1).Should().Be(ReleaseCandidateEngine.DecisionPush);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, tag: TagText(objectType: "tag")).Should().Be(ReleaseCandidateEngine.DecisionReject);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, tag: TagText(name: "v9.9.9")).Should().Be(ReleaseCandidateEngine.DecisionReject);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, tag: TagText(sha: OtherSha)).Should().Be(ReleaseCandidateEngine.DecisionReject);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, tag: TagText(toolExit: 1)).Should().Be(ReleaseCandidateEngine.DecisionReject);
+		}
+		finally
+		{
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
+	[Fact(DisplayName = "Publication accepts one matching nupkg and rejects a second package, symbols, or a different hash")]
+	public void Publication_IdentityRequiresTheManifestBytes()
+	{
+		var root = Temp();
+		try
+		{
+			var ready = ReadyRelease(root);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1).Should().Be(ReleaseCandidateEngine.DecisionPush);
+			var directory = Path.Combine(root, "pkg");
+			WritePackage(directory, "Monaco.Template.2.8.1.nupkg", "2.8.1");
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1).Should().Be(ReleaseCandidateEngine.DecisionReject);
+			File.Delete(Path.Combine(directory, "Monaco.Template.2.8.1.nupkg"));
+			File.WriteAllBytes(Path.Combine(directory, "Monaco.Template.2.8.0.snupkg"), [0x50, 0x4B]);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1).Should().Be(ReleaseCandidateEngine.DecisionReject);
+			File.Delete(Path.Combine(directory, "Monaco.Template.2.8.0.snupkg"));
+			var mismatched = new ReleaseManifest(1,
+												 Sha,
+												 ReleaseCandidateEngine.PackageId,
+												 Version,
+												 ready.FileName,
+												 new string('a', 64),
+												 "1234567890",
+												 1,
+												 "1234567890",
+												 1);
+			ReleaseCandidateEngine.TryWriteManifest(mismatched, out var bytes, out var error).Should().BeTrue(error);
+			var recorded = new string('a', 64);
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, manifest: bytes, run: RunText("1234567890", 1, recorded), tier3: RunText("1234567890", 1, recorded))
+				.Should().Be(ReleaseCandidateEngine.DecisionReject);
+			File.Delete(Path.Combine(directory, ready.FileName));
+			WritePackage(directory, ready.FileName, Version, "Other");
+			Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1).Should().Be(ReleaseCandidateEngine.DecisionReject);
+		}
+		finally
+		{
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
+	[Fact(DisplayName = "Before the push, only an absent package may push")]
+	public void Publication_BeforePushPollsOnlyAnUnclearRegistry()
+	{
+		var root = Temp();
+		try
+		{
+			var ready = ReadyRelease(root);
+			var before = ReleaseCandidateEngine.PublicationPhaseBefore;
+			Decide(root, ready, NugetText(404), before, 1).Should().Be(ReleaseCandidateEngine.DecisionPush);
+			Decide(root, ready, NugetText(200), before, 1, uploaded: "same", served: "same").Should().Be(ReleaseCandidateEngine.DecisionReject);
+			Decide(root, ready, NugetText(409), before, 1, uploaded: "same", served: "same").Should().Be(ReleaseCandidateEngine.DecisionReject);
+			Decide(root, ready, NugetText(null, 28), before, 1).Should().Be(ReleaseCandidateEngine.DecisionPoll);
+			Decide(root, ready, NugetText(500), before, 1).Should().Be(ReleaseCandidateEngine.DecisionPoll);
+			Decide(root, ready, NugetText(500), before, 4).Should().Be(ReleaseCandidateEngine.DecisionPoll);
+			Decide(root, ready, NugetText(500), before, 5).Should().Be(ReleaseCandidateEngine.DecisionReconcile);
+			Decide(root, ready, NugetText(null, 28), before, 5).Should().Be(ReleaseCandidateEngine.DecisionReconcile);
+			Decide(root, ready, NugetText(404), before, 0).Should().Be(ReleaseCandidateEngine.DecisionReject);
+		}
+		finally
+		{
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
+	[Fact(DisplayName = "After the push, a matching content hash is acceptance and nothing is pushed again")]
+	public void Publication_AfterPushAcceptsTheContentHash()
+	{
+		var root = Temp();
+		try
+		{
+			var ready = ReadyRelease(root);
+			var after = ReleaseCandidateEngine.PublicationPhaseAfter;
+			Decide(root, ready, NugetText(200), after, 1, uploaded: "hash-a", served: "hash-a").Should().Be(ReleaseCandidateEngine.DecisionAccepted);
+			Decide(root, ready, NugetText(200), after, 5, uploaded: "hash-a", served: "hash-a").Should().Be(ReleaseCandidateEngine.DecisionAccepted);
+			Decide(root, ready, NugetText(200), after, 1, uploaded: "hash-a", served: "hash-b").Should().Be(ReleaseCandidateEngine.DecisionReconcile);
+			Decide(root, ready, NugetText(200), after, 1).Should().Be(ReleaseCandidateEngine.DecisionReconcile);
+			Decide(root, ready, NugetText(404), after, 1).Should().Be(ReleaseCandidateEngine.DecisionPoll);
+			Decide(root, ready, NugetText(409), after, 1).Should().Be(ReleaseCandidateEngine.DecisionPoll);
+			Decide(root, ready, NugetText(500), after, 1).Should().Be(ReleaseCandidateEngine.DecisionPoll);
+			Decide(root, ready, NugetText(404), after, 4).Should().Be(ReleaseCandidateEngine.DecisionPoll);
+			Decide(root, ready, NugetText(404), after, 5).Should().Be(ReleaseCandidateEngine.DecisionReconcile);
+			Decide(root, ready, NugetText(409), after, 5).Should().Be(ReleaseCandidateEngine.DecisionReconcile);
+			Decide(root, ready, NugetText(null, 28), after, 5).Should().Be(ReleaseCandidateEngine.DecisionReconcile);
+		}
+		finally
+		{
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
+	[Fact(DisplayName = "A publisher retry pushes only while NuGet is still absent")]
+	public void Publication_RetryPushesOnlyWhileTheVersionIsAbsent()
+	{
+		var root = Temp();
+		try
+		{
+			var ready = ReadyRelease(root);
+			var before = ReleaseCandidateEngine.PublicationPhaseBefore;
+			Decide(root, ready, NugetText(404), before, 1).Should().Be(ReleaseCandidateEngine.DecisionPush);
+			Decide(root, ready, NugetText(404), before, 1).Should().Be(ReleaseCandidateEngine.DecisionPush);
+			Decide(root, ready, NugetText(200), before, 1, uploaded: "hash-a", served: "hash-a").Should().Be(ReleaseCandidateEngine.DecisionReject);
+		}
+		finally
+		{
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
+	[Fact(DisplayName = "publish prints one word and exits only for push or accepted")]
+	public void Publication_CommandPrintsOneWord()
+	{
+		var root = Temp();
+		var previous = Console.Out;
+		var stdout = new StringWriter();
+		try
+		{
+			var ready = ReadyRelease(root);
+			Console.SetOut(stdout);
+			PublishCommand(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1).Should().Be(0);
+			Lines(stdout).Should().Equal(ReleaseCandidateEngine.DecisionPush);
+			stdout.GetStringBuilder().Clear();
+			PublishCommand(root, ready, NugetText(200), ReleaseCandidateEngine.PublicationPhaseAfter, 1, "hash-a", "hash-a").Should().Be(0);
+			Lines(stdout).Should().Equal(ReleaseCandidateEngine.DecisionAccepted);
+			stdout.GetStringBuilder().Clear();
+			PublishCommand(root, ready, NugetText(200), ReleaseCandidateEngine.PublicationPhaseBefore, 1).Should().Be(1);
+			Lines(stdout).Should().Equal(ReleaseCandidateEngine.DecisionReject);
+			stdout.GetStringBuilder().Clear();
+			PublishCommand(root, ready, NugetText(500), ReleaseCandidateEngine.PublicationPhaseBefore, 1).Should().Be(1);
+			Lines(stdout).Should().Equal(ReleaseCandidateEngine.DecisionPoll);
+			stdout.GetStringBuilder().Clear();
+			PublishCommand(root, ready, NugetText(200), ReleaseCandidateEngine.PublicationPhaseAfter, 1, "hash-a", "hash-b").Should().Be(1);
+			Lines(stdout).Should().Equal(ReleaseCandidateEngine.DecisionReconcile);
+		}
+		finally
+		{
+			Console.SetOut(previous);
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
+	[Fact(DisplayName = "The harness-free publisher rejects a bad fixture and the content hash ignores the signature")]
+	public async Task HarnessFree_RejectsAndContentHashIgnoresTheSignature()
+	{
+		var root = Temp();
+		try
+		{
+			var manifest = Path.Combine(root, "manifest.json");
+			var assets = Path.Combine(root, "assets.txt");
+			var tag = Path.Combine(root, "tag.txt");
+			var run = Path.Combine(root, "run.txt");
+			var tier3 = Path.Combine(root, "tier3.txt");
+			var nuget = Path.Combine(root, "nuget.txt");
+			var directory = Path.Combine(root, "pkg");
+			Directory.CreateDirectory(directory);
+			await File.WriteAllTextAsync(manifest, "{");
+			await File.WriteAllTextAsync(assets, ReleaseCandidateEngine.ManifestFileName + "\n");
+			await File.WriteAllTextAsync(tag, "tool-exit: 1\n");
+			await File.WriteAllTextAsync(run, "tool-exit: 1\n");
+			await File.WriteAllTextAsync(tier3, "tool-exit: 1\n");
+			await File.WriteAllTextAsync(nuget, "tool-exit: 0\nhttp-status: 404\n");
+			var rejected = await RunHarnessAsync("publish",
+												  "--manifest", manifest,
+												  "--directory", directory,
+												  "--assets", assets,
+												  "--tag-probe", tag,
+												  "--run-probe", run,
+												  "--tier3-probe", tier3,
+												  "--nuget-probe", nuget,
+												  "--phase", "before",
+												  "--attempt", "1");
+			rejected.ExitCode.Should().Be(1, rejected.Stderr + rejected.Stdout);
+			LastLine(rejected.Stdout).Should().Be(ReleaseCandidateEngine.DecisionReject);
+
+			var ready = ReadyRelease(root);
+			var pushed = await HarnessPublish(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1);
+			pushed.ExitCode.Should().Be(0, pushed.Stderr + pushed.Stdout);
+			LastLine(pushed.Stdout).Should().Be(ReleaseCandidateEngine.DecisionPush);
+			var accepted = await HarnessPublish(root, ready, NugetText(200), ReleaseCandidateEngine.PublicationPhaseAfter, 1, "hash-a", "hash-a");
+			accepted.ExitCode.Should().Be(0, accepted.Stderr + accepted.Stdout);
+			LastLine(accepted.Stdout).Should().Be(ReleaseCandidateEngine.DecisionAccepted);
+			var manifestPath = Path.Combine(root, "manifest.json");
+			var versionField = await RunHarnessAsync("manifest-field", "--manifest", manifestPath, "--property", "packageVersion");
+			versionField.ExitCode.Should().Be(0, versionField.Stderr + versionField.Stdout);
+			LastLine(versionField.Stdout).Should().Be(Version);
+			var fileField = await RunHarnessAsync("manifest-field", "--manifest", manifestPath, "--property", "nupkgFileName");
+			fileField.ExitCode.Should().Be(0, fileField.Stderr + fileField.Stdout);
+			LastLine(fileField.Stdout).Should().Be(ready.FileName);
+
+			var package = Path.Combine(root, "Monaco.Template.2.8.0.nupkg");
+			WriteSignablePackage(package);
+			var before = await File.ReadAllBytesAsync(package);
+			var unsigned = await RunHarnessAsync("content-hash", "--nupkg", package);
+			unsigned.ExitCode.Should().Be(0, unsigned.Stderr);
+			var contentHash = LastLine(unsigned.Stdout);
+			contentHash.Should().NotBeNullOrWhiteSpace();
+			(await File.ReadAllBytesAsync(package)).Should().Equal(before);
+
+			var signedPath = Path.Combine(root, "signed.nupkg");
+			await SignCopyAsync(package, signedPath);
+			var signedBytes = await File.ReadAllBytesAsync(signedPath);
+			Convert.ToHexString(SHA256.HashData(signedBytes)).Should().NotBe(Convert.ToHexString(SHA256.HashData(before)));
+			var signed = await RunHarnessAsync("content-hash", "--nupkg", signedPath);
+			signed.ExitCode.Should().Be(0, signed.Stderr);
+			LastLine(signed.Stdout).Should().Be(contentHash);
+			(await File.ReadAllBytesAsync(package)).Should().Equal(before);
+			var other = Path.Combine(root, "Monaco.Template.other.nupkg");
+			WriteSignablePackage(other, "different-bytes");
+			var otherHash = await RunHarnessAsync("content-hash", "--nupkg", other);
+			otherHash.ExitCode.Should().Be(0, otherHash.Stderr);
+			LastLine(otherHash.Stdout).Should().NotBe(contentHash);
+
+			var candidateProject = await File.ReadAllTextAsync(FindRepoFile(Path.Combine("eng", "Monaco.Eng.ReleaseCandidate", "Monaco.Eng.ReleaseCandidate.csproj")));
+			candidateProject.Should().Contain("Monaco.Eng.GeneratedShapeHarness");
+			candidateProject.Should().NotContain("NuGet.Packaging");
+			var publisherProject = await File.ReadAllTextAsync(FindRepoFile(Path.Combine("eng", "Monaco.Eng.SameBitPublish", "Monaco.Eng.SameBitPublish.csproj")));
+			publisherProject.Should().Contain("NuGet.Packaging");
+			publisherProject.Should().Contain("ReleaseCandidateEngine.cs");
+			publisherProject.Should().NotContain("GeneratedShapeHarness");
+			var solution = await File.ReadAllTextAsync(FindRepoFile(Path.Combine("eng", "Monaco.Eng.slnx")));
+			solution.Should().Contain("Monaco.Eng.SameBitPublish/Monaco.Eng.SameBitPublish.csproj");
 		}
 		finally
 		{
@@ -689,5 +1074,234 @@ public sealed class ReleaseCandidateEngineTests
 		}
 
 		throw new FileNotFoundException(relative);
+	}
+
+	private readonly record struct Ready(byte[] Manifest, string Assets, string Tag, string Run, string Tier3, string FileName, string Hash);
+
+	private static Ready ReadyRelease(string root, string tier3Id = "1234567890", int tier3Attempt = 1)
+	{
+		var directory = Path.Combine(root, "pkg");
+		WritePackage(directory, "Monaco.Template." + Version + ".nupkg", Version);
+		ReleaseCandidateEngine.TryAcceptPackageDirectory(directory, ReleaseCandidateEngine.PackageId, Version, out var acceptance, out var error).Should().BeTrue(error);
+		var manifest = new ReleaseManifest(1,
+										   Sha,
+										   ReleaseCandidateEngine.PackageId,
+										   Version,
+										   acceptance.FileName,
+										   acceptance.Sha256,
+										   "1234567890",
+										   1,
+										   tier3Id,
+										   tier3Attempt);
+		ReleaseCandidateEngine.TryWriteManifest(manifest, out var bytes, out error).Should().BeTrue(error);
+		return new(bytes,
+				   ReleaseCandidateEngine.ManifestFileName + "\n" + acceptance.FileName + "\n",
+				   TagText(),
+				   RunText("1234567890", 1, acceptance.Sha256),
+				   RunText(tier3Id, tier3Attempt, acceptance.Sha256),
+				   acceptance.FileName,
+				   acceptance.Sha256);
+	}
+
+	private static string Decide(string root,
+								 Ready ready,
+								 string nuget,
+								 string phase,
+								 int attempt,
+								 string? assets = null,
+								 string? tag = null,
+								 string? run = null,
+								 string? tier3 = null,
+								 byte[]? manifest = null,
+								 string? uploaded = null,
+								 string? served = null) =>
+		ReleaseCandidateEngine.DecidePublication(manifest ?? ready.Manifest,
+												 Path.Combine(root, "pkg"),
+												 assets ?? ready.Assets,
+												 tag ?? ready.Tag,
+												 run ?? ready.Run,
+												 tier3 ?? ready.Tier3,
+												 nuget,
+												 phase,
+												 attempt,
+												 uploaded,
+												 served);
+
+	private static void RejectPublication(string root, Ready ready, byte[] manifest) =>
+		Decide(root, ready, NugetText(404), ReleaseCandidateEngine.PublicationPhaseBefore, 1, manifest: manifest)
+			.Should().Be(ReleaseCandidateEngine.DecisionReject);
+
+	private static byte[] Written(string version)
+	{
+		var manifest = new ReleaseManifest(1,
+										   Sha,
+										   ReleaseCandidateEngine.PackageId,
+										   version,
+										   "Monaco.Template." + version + ".nupkg",
+										   Hash,
+										   "1234567890",
+										   1,
+										   "1234567890",
+										   1);
+		ReleaseCandidateEngine.TryWriteManifest(manifest, out var bytes, out var error).Should().BeTrue(error);
+		return bytes;
+	}
+
+	private static string RunText(string runId,
+								  int attempt,
+								  string hash,
+								  string workflow = ".github/workflows/release.yml",
+								  string ev = "workflow_dispatch",
+								  string conclusion = "success",
+								  string sha = Sha,
+								  int toolExit = 0) =>
+		"tool-exit: " + toolExit + "\n" +
+		"run-id: " + runId + "\n" +
+		"run-attempt: " + attempt + "\n" +
+		"workflow: " + workflow + "\n" +
+		"event: " + ev + "\n" +
+		"conclusion: " + conclusion + "\n" +
+		"head-sha: " + sha + "\n" +
+		"recorded-package-id: " + ReleaseCandidateEngine.PackageId + "\n" +
+		"recorded-package-version: " + Version + "\n" +
+		"recorded-nupkg-sha256: " + hash + "\n";
+
+	private static string TagText(string name = "v" + Version, string objectType = "commit", string sha = Sha, int toolExit = 0) =>
+		"tool-exit: " + toolExit + "\nname: " + name + "\nobject-type: " + objectType + "\nsha: " + sha + "\n";
+
+	private static string NugetText(int? status, int toolExit = 0) =>
+		toolExit != 0 || status is null
+			? "tool-exit: " + toolExit + "\nhttp-status:\n"
+			: "tool-exit: 0\nhttp-status: " + status.Value + "\n";
+
+	private static int PublishCommand(string root, Ready ready, string nuget, string phase, int attempt, string? uploaded = null, string? served = null) =>
+		ReleaseCandidateRun.Execute(PublishArguments(root, ready, nuget, phase, attempt, uploaded, served));
+
+	private static Task<(int ExitCode, string Stdout, string Stderr)> HarnessPublish(string root, Ready ready, string nuget, string phase, int attempt, string? uploaded = null, string? served = null) =>
+		RunHarnessAsync(PublishArguments(root, ready, nuget, phase, attempt, uploaded, served));
+
+	private static string[] PublishArguments(string root, Ready ready, string nuget, string phase, int attempt, string? uploaded, string? served)
+	{
+		var manifest = Path.Combine(root, "manifest.json");
+		var assets = Path.Combine(root, "assets.txt");
+		var tag = Path.Combine(root, "tag.txt");
+		var run = Path.Combine(root, "run.txt");
+		var tier3 = Path.Combine(root, "tier3.txt");
+		var nugetPath = Path.Combine(root, "nuget.txt");
+		File.WriteAllBytes(manifest, ready.Manifest);
+		File.WriteAllText(assets, ready.Assets);
+		File.WriteAllText(tag, ready.Tag);
+		File.WriteAllText(run, ready.Run);
+		File.WriteAllText(tier3, ready.Tier3);
+		File.WriteAllText(nugetPath, nuget);
+		var args = new List<string>
+		{
+			"publish",
+			"--manifest", manifest,
+			"--directory", Path.Combine(root, "pkg"),
+			"--assets", assets,
+			"--tag-probe", tag,
+			"--run-probe", run,
+			"--tier3-probe", tier3,
+			"--nuget-probe", nugetPath,
+			"--phase", phase,
+			"--attempt", attempt.ToString(System.Globalization.CultureInfo.InvariantCulture)
+		};
+		if (uploaded is not null)
+		{
+			args.Add("--content-hash");
+			args.Add(uploaded);
+		}
+
+		if (served is not null)
+		{
+			args.Add("--served-content-hash");
+			args.Add(served);
+		}
+
+		return [.. args];
+	}
+
+	private static async Task<(int ExitCode, string Stdout, string Stderr)> RunHarnessAsync(params string[] args)
+	{
+		var csproj = FindRepoFile(Path.Combine("eng", "Monaco.Eng.SameBitPublish", "Monaco.Eng.SameBitPublish.csproj"));
+		var start = new ProcessStartInfo("dotnet")
+		{
+			RedirectStandardOutput = true,
+			RedirectStandardError = true,
+			UseShellExecute = false,
+			CreateNoWindow = true
+		};
+		start.Environment["DOTNET_NOLOGO"] = "1";
+		start.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+		start.Environment["NUGET_CERT_REVOCATION_MODE"] = "offline";
+		start.ArgumentList.Add("run");
+		start.ArgumentList.Add("--project");
+		start.ArgumentList.Add(csproj);
+		start.ArgumentList.Add("--");
+		foreach (var arg in args)
+			start.ArgumentList.Add(arg);
+
+		using var process = Process.Start(start);
+		process.Should().NotBeNull();
+		var stdoutTask = process!.StandardOutput.ReadToEndAsync();
+		var stderrTask = process.StandardError.ReadToEndAsync();
+		using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+		try
+		{
+			await process.WaitForExitAsync(timeout.Token);
+		}
+		catch (OperationCanceledException)
+		{
+			process.Kill(entireProcessTree: true);
+			throw new TimeoutException(await stderrTask);
+		}
+
+		return (process.ExitCode, await stdoutTask, await stderrTask);
+	}
+
+	private static string LastLine(string text)
+	{
+		var lines = text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+		return lines.Length == 0 ? "" : lines[^1].Trim();
+	}
+
+	private static void WriteSignablePackage(string path, string contentText = "same-bit")
+	{
+		var builder = new PackageBuilder
+		{
+			Id = ReleaseCandidateEngine.PackageId,
+			Version = NuGetVersion.Parse(Version),
+			Description = "Same-bit content hash fixture."
+		};
+		builder.Authors.Add("Monaco");
+		var content = Path.Combine(Path.GetDirectoryName(path)!, Path.GetFileName(path) + ".readme.txt");
+		File.WriteAllText(content, contentText);
+		builder.Files.Add(new PhysicalPackageFile { SourcePath = content, TargetPath = "readme.txt" });
+		using var stream = File.Create(path);
+		builder.Save(stream);
+	}
+
+	private static async Task SignCopyAsync(string source, string destination)
+	{
+		Environment.SetEnvironmentVariable("NUGET_CERT_REVOCATION_MODE", "offline");
+		using var rsa = RSA.Create(2048);
+		var certificateRequest = new CertificateRequest(new X500DistinguishedName("CN=Monaco Other Signature"),
+														rsa,
+														System.Security.Cryptography.HashAlgorithmName.SHA256,
+														RSASignaturePadding.Pkcs1);
+		certificateRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+		certificateRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+		var usages = new OidCollection { new Oid("1.3.6.1.5.5.7.3.3") };
+		certificateRequest.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(usages, true));
+		using var generated = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddDays(1));
+		using var certificate = X509CertificateLoader.LoadPkcs12(generated.Export(X509ContentType.Pfx, "monaco"), "monaco", X509KeyStorageFlags.Exportable);
+		using var signRequest = new AuthorSignPackageRequest(certificate, NuGet.Common.HashAlgorithmName.SHA256);
+		signRequest.AllowUntrustedRoot = true;
+		var partial = destination + ".partial";
+		using (var options = SigningOptions.CreateFromFilePaths(source, partial, false, new X509SignatureProvider(null), NullLogger.Instance))
+			await SigningUtility.SignAsync(options, signRequest, CancellationToken.None);
+
+		File.Move(partial, destination, overwrite: true);
 	}
 }

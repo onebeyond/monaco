@@ -22,7 +22,7 @@ public static class ReleaseCandidateRun
 	public static int Execute(string[] args)
 	{
 		if (args.Length == 0)
-			return Fail("Usage: preflight | accept-package | write-manifest | cleanup | smoke | print-json | write-receipt | mark-draft");
+			return Fail("Usage: preflight | accept-package | write-manifest | cleanup | smoke | print-json | write-receipt | mark-draft | publish");
 
 		var command = args[0];
 		var flags = Flags(args[1..]);
@@ -36,8 +36,34 @@ public static class ReleaseCandidateRun
 			"print-json" => PrintJson(flags),
 			"write-receipt" => WriteReceipt(flags),
 			"mark-draft" => MarkDraft(flags),
+			"publish" => Publish(flags),
 			_ => Fail($"Unknown command '{command}'.")
 		};
+	}
+
+	private static int Publish(Dictionary<string, string> flags)
+	{
+		if (!TryExit(Required(flags, "--attempt"), out var attempt))
+		{
+			Console.WriteLine(ReleaseCandidateEngine.DecisionReject);
+			return 1;
+		}
+
+		flags.TryGetValue("--content-hash", out var uploaded);
+		flags.TryGetValue("--served-content-hash", out var served);
+		var decision = ReleaseCandidateEngine.DecidePublicationFromPaths(Required(flags, "--manifest"),
+																		 Required(flags, "--directory"),
+																		 Required(flags, "--assets"),
+																		 Required(flags, "--tag-probe"),
+																		 Required(flags, "--run-probe"),
+																		 Required(flags, "--tier3-probe"),
+																		 Required(flags, "--nuget-probe"),
+																		 Required(flags, "--phase"),
+																		 attempt,
+																		 uploaded,
+																		 served);
+		Console.WriteLine(decision);
+		return decision is ReleaseCandidateEngine.DecisionPush or ReleaseCandidateEngine.DecisionAccepted ? 0 : 1;
 	}
 
 	private static int Identity(Dictionary<string, string> flags)
