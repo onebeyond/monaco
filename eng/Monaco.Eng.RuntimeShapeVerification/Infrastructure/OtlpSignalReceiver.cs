@@ -47,9 +47,9 @@ public sealed class OtlpSignalReceiver : IAsyncDisposable
 		var http = await StartHttpCoreAsync();
 		IContainer? bridge = null;
 		string? configPath = null;
+		var grpcHostPort = NextDevelopmentHostPort();
 		try
 		{
-			var grpcHostPort = NextDevelopmentHostPort();
 			var hostPort = new Uri(http.HttpEndpoint).Port;
 			var config = $$"""
 						   receivers:
@@ -77,11 +77,12 @@ public sealed class OtlpSignalReceiver : IAsyncDisposable
 						   """;
 			configPath = Path.Combine(Path.GetTempPath(), $"otel-bridge-{Guid.NewGuid():N}.yaml");
 			await File.WriteAllTextAsync(configPath, config);
-			bridge = new ContainerBuilder("otel/opentelemetry-collector-contrib:0.120.0").WithPortBinding(grpcHostPort, 4317)
+			bridge = new ContainerBuilder("otel/opentelemetry-collector-contrib:0.120.0").WithPortBinding(grpcHostPort.Port, 4317)
 																						 .WithBindMount(configPath, "/etc/otelcol-contrib/config.yaml")
 																						 .WithCommand("--config=/etc/otelcol-contrib/config.yaml")
 																						 .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("Everything is ready"))
 																						 .Build();
+			grpcHostPort.Dispose();
 			await bridge.StartAsync();
 			var mappedPort = bridge.GetMappedPublicPort(4317);
 			if (mappedPort == 4317)
@@ -91,6 +92,7 @@ public sealed class OtlpSignalReceiver : IAsyncDisposable
 		}
 		catch
 		{
+			grpcHostPort.Dispose();
 			if (bridge is not null)
 			{
 				try
@@ -128,17 +130,8 @@ public sealed class OtlpSignalReceiver : IAsyncDisposable
 		}
 	}
 
-	private static int NextDevelopmentHostPort()
-	{
-		int port;
-		do
-		{
-			port = ShapeHostSet.GetFreeTcpPort();
-		}
-		while (port == 4317);
-
-		return port;
-	}
+	private static LoopbackPortReservation NextDevelopmentHostPort() =>
+		LoopbackPortReservation.Reserve();
 
 	private static async Task FreeHostPortAsync()
 	{

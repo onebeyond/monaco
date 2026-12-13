@@ -290,6 +290,31 @@ public sealed class ReleaseCandidateEngineTests
 		ReleaseCandidateEngine.ClassifyReleaseProbe(0, "present", null, "v2.8.0").Kind.Should().Be(CollisionKind.Ambiguous);
 	}
 
+	[Fact(DisplayName = "Cleanup exits 1 and prints nothing when the receipt is unreadable")]
+	public void Cleanup_UnreadableReceiptExitsWithoutDeletes()
+	{
+		var root = Temp();
+		var previous = Console.Out;
+		var stdout = new StringWriter();
+		try
+		{
+			var receipt = Path.Combine(root, "receipt.json");
+			var tag = Path.Combine(root, "tag.txt");
+			var release = Path.Combine(root, "release.txt");
+			File.WriteAllText(receipt, "not-a-receipt\n");
+			Console.SetOut(stdout);
+			ReleaseCandidateRun.Execute(["cleanup", "--receipt", receipt, "--run-id", "1234567890", "--run-attempt", "1", "--tag-probe", tag, "--release-probe", release])
+							   .Should().Be(1);
+			stdout.ToString().Should().NotContain("delete-tag");
+			stdout.ToString().Should().NotContain("delete-draft");
+		}
+		finally
+		{
+			Console.SetOut(previous);
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
 	[Fact(DisplayName = "PlanCleanup with another run id deletes nothing")]
 	public void PlanCleanup_DifferentRunIdDeletesNothing()
 	{
@@ -448,8 +473,49 @@ public sealed class ReleaseCandidateEngineTests
 		release.Should().NotContain("observability-characterization");
 		release.Should().NotContain("nuget_api_key");
 
+		var jobsAt = release.IndexOf("\njobs:", StringComparison.Ordinal);
+		jobsAt.Should().BeGreaterThan(0);
+		var triggers = release[..jobsAt];
+		triggers.Should().Contain("on:");
+		triggers.Should().Contain("workflow_dispatch:");
+		triggers.IndexOf("workflow_dispatch:", StringComparison.Ordinal).Should().BeGreaterThan(triggers.IndexOf("on:", StringComparison.Ordinal));
+		triggers.Should().Contain("\n  release:");
+		triggers.Should().Contain("types: [published]");
+		triggers.IndexOf("types: [published]", StringComparison.Ordinal).Should().BeGreaterThan(triggers.IndexOf("\n  release:", StringComparison.Ordinal));
+		candidate.Should().Contain("if: github.event_name == 'workflow_dispatch'");
+		published.Should().Contain("if: github.event_name == 'release'");
+
+		var createDraftAt = candidate.IndexOf("- name: Create draft release", StringComparison.Ordinal);
+		var recordDraftAt = candidate.IndexOf("- name: Record draft release", StringComparison.Ordinal);
+		createDraftAt.Should().BeGreaterThanOrEqualTo(0);
+		recordDraftAt.Should().BeGreaterThan(createDraftAt);
+		var createDraftBody = candidate[createDraftAt..recordDraftAt];
+		createDraftBody.Should().Contain("gh release create");
+		createDraftBody.Should().Contain("--draft");
+
+		var pushGate = decideBody.IndexOf("if [ \"$decision\" = \"push\" ] && [ \"$status_code\" -eq 0 ]; then", StringComparison.Ordinal);
+		pushGate.Should().BeGreaterThanOrEqualTo(0);
+		var exitOk = decideBody.IndexOf("exit 0", StringComparison.Ordinal);
+		exitOk.Should().BeGreaterThan(pushGate);
+		var pollGate = decideBody.IndexOf("if [ \"$decision\" != \"poll\" ] || [ \"$attempt\" -ge 5 ]; then", StringComparison.Ordinal);
+		pollGate.Should().BeGreaterThan(exitOk);
+		decideBody.IndexOf("exit 1", pollGate, StringComparison.Ordinal).Should().BeGreaterThan(pollGate);
+
+		var cleanupAt = candidate.IndexOf("- name: Cleanup candidate", StringComparison.Ordinal);
+		cleanupAt.Should().BeGreaterThanOrEqualTo(0);
+		var cleanupBody = candidate[cleanupAt..];
+		var deleteTagGate = cleanupBody.IndexOf("grep -qx 'delete-tag'", StringComparison.Ordinal);
+		deleteTagGate.Should().BeGreaterThanOrEqualTo(0);
+		var deleteTagPush = cleanupBody.IndexOf("git push origin \":refs/tags/${tag}\"", StringComparison.Ordinal);
+		deleteTagPush.Should().BeGreaterThan(deleteTagGate);
+		var deleteDraftGate = cleanupBody.IndexOf("grep -qx 'delete-draft'", StringComparison.Ordinal);
+		deleteDraftGate.Should().BeGreaterThan(deleteTagPush);
+		cleanupBody.IndexOf("gh release delete", StringComparison.Ordinal).Should().BeGreaterThan(deleteDraftGate);
+
 		smoke.Should().Contain("InstallAndGenerateShapeAsync");
-		smoke.Should().Contain("mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04");
+		smoke.Should().Contain("mssql-server-image.lock.json");
+		smoke.Should().Contain("provenanceTag");
+		smoke.Should().NotContain("2022-CU14");
 		smoke.Should().Contain("rabbitmq:3.11");
 		smoke.Should().Contain("mcr.microsoft.com/azure-storage/azurite:3.28.0");
 		smoke.Should().Contain("quay.io/keycloak/keycloak:25.0.6");

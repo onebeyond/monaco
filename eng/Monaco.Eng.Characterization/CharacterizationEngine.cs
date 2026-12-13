@@ -19,7 +19,7 @@ public static partial class CharacterizationEngine
 	public const int R5BacklogMessages = 2000;
 	public const int HealthyReferenceSeconds = 60;
 	public const int OutageSeconds = 180;
-	public const string SqlServerImage = "mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04";
+	public static string SqlServerImage => ReadSqlServerImage();
 
 	static readonly string[] DimensionNames =
 	[
@@ -796,6 +796,53 @@ public static partial class CharacterizationEngine
 			array.Add(value);
 
 		return array;
+	}
+
+	static string ReadSqlServerImage()
+	{
+		var path = FindSqlServerImageLock();
+		try
+		{
+			using var document = JsonDocument.Parse(File.ReadAllText(path));
+			var repository = SqlLockString(document.RootElement, path, "repository");
+			var provenanceTag = SqlLockString(document.RootElement, path, "provenanceTag");
+			return repository + ":" + provenanceTag;
+		}
+		catch (JsonException exception)
+		{
+			throw new InvalidOperationException($"SQL Server image lock '{path}' is not valid JSON.", exception);
+		}
+	}
+
+	static string SqlLockString(JsonElement root, string path, string name)
+	{
+		if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty(name, out var property) || property.ValueKind != JsonValueKind.String)
+			throw new InvalidOperationException($"SQL Server image lock '{path}' must contain string property '{name}'.");
+
+		var value = property.GetString();
+		if (string.IsNullOrWhiteSpace(value))
+			throw new InvalidOperationException($"SQL Server image lock '{path}' property '{name}' is empty.");
+
+		return value;
+	}
+
+	static string FindSqlServerImageLock()
+	{
+		var relative = Path.Combine("eng", "mssql-server-image.lock.json");
+		foreach (var start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+		{
+			if (string.IsNullOrWhiteSpace(start))
+				continue;
+
+			for (var directory = new DirectoryInfo(start); directory is not null; directory = directory.Parent)
+			{
+				var candidate = Path.Combine(directory.FullName, relative);
+				if (File.Exists(candidate))
+					return candidate;
+			}
+		}
+
+		throw new FileNotFoundException("Could not find eng/mssql-server-image.lock.json by walking parent directories from the application base directory and the current directory.", relative);
 	}
 
 	sealed class DimensionRow

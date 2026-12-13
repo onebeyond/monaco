@@ -12,14 +12,14 @@ public static class Program
 		var stdout = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)) { AutoFlush = true };
 		Console.SetOut(stdout);
 
-		var dataPort = ReserveLoopbackPort();
+		var reservedDataPort = ReserveLoopbackPort();
 		var control = new TcpListener(IPAddress.Loopback, 0);
 		control.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
 		control.Start();
 		var controlPort = ((IPEndPoint)control.LocalEndpoint).Port;
-		var server = new FaultServer(dataPort);
+		var server = new FaultServer(reservedDataPort);
 
-		Console.WriteLine($"data=http://127.0.0.1:{dataPort}");
+		Console.WriteLine($"data=http://127.0.0.1:{reservedDataPort.Port}");
 		Console.WriteLine($"control=http://127.0.0.1:{controlPort}");
 
 		while (true)
@@ -53,13 +53,33 @@ public static class Program
 		client.Dispose();
 	}
 
-	private static int ReserveLoopbackPort()
+	private static ReservedLoopbackPort ReserveLoopbackPort()
 	{
 		var listener = new TcpListener(IPAddress.Loopback, 0);
 		listener.Start();
-		var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-		listener.Stop();
-		return port;
+		return new ReservedLoopbackPort(listener);
+	}
+}
+
+internal sealed class ReservedLoopbackPort : IDisposable
+{
+	private readonly TcpListener _listener;
+	private int _released;
+
+	internal ReservedLoopbackPort(TcpListener listener)
+	{
+		_listener = listener;
+		Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+	}
+
+	internal int Port { get; }
+
+	public void Dispose()
+	{
+		if (Interlocked.Exchange(ref _released, 1) != 0)
+			return;
+
+		_listener.Stop();
 	}
 }
 
@@ -82,6 +102,7 @@ internal sealed class FaultServer
 	private readonly Lock _gate = new();
 	private readonly List<FaultPayload> _payloads = [];
 	private readonly List<TcpClient> _held = [];
+	private ReservedLoopbackPort? _reservedDataPort;
 	private string _mode = "refuse";
 	private TcpListener? _dataListener;
 	private CancellationTokenSource? _dataCts;
@@ -92,8 +113,11 @@ internal sealed class FaultServer
 	private int _responseStatus;
 	private byte[] _responseBody = [];
 
-	public FaultServer(int dataPort) =>
-		_dataPort = dataPort;
+	public FaultServer(ReservedLoopbackPort reservedDataPort)
+	{
+		_reservedDataPort = reservedDataPort;
+		_dataPort = reservedDataPort.Port;
+	}
 
 	public async Task HandleControlAsync(TcpClient client)
 	{
@@ -168,6 +192,7 @@ internal sealed class FaultServer
 
 	private void StartDataListener()
 	{
+		Interlocked.Exchange(ref _reservedDataPort, null)?.Dispose();
 		var listener = new TcpListener(IPAddress.Loopback, _dataPort);
 		listener.Server.ExclusiveAddressUse = false;
 		listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);

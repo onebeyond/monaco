@@ -12,7 +12,7 @@ public sealed class R1DashboardSmoke
 {
 	public const string DashboardCommand = "aspire dashboard run --otlp-grpc-url http://localhost:4317";
 
-	const string SqlImage = "mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04";
+	static string SqlImage => ReadSqlServerImage();
 	const string RabbitImage = "rabbitmq:3.11";
 	const string AzuriteImage = "mcr.microsoft.com/azure-storage/azurite:3.28.0";
 	const string KeycloakImage = "quay.io/keycloak/keycloak:25.0.6";
@@ -630,6 +630,53 @@ public sealed class R1DashboardSmoke
 		}
 
 		return "";
+	}
+
+	static string ReadSqlServerImage()
+	{
+		var path = FindSqlServerImageLock();
+		try
+		{
+			using var document = JsonDocument.Parse(File.ReadAllText(path));
+			var repository = SqlLockString(document.RootElement, path, "repository");
+			var provenanceTag = SqlLockString(document.RootElement, path, "provenanceTag");
+			return repository + ":" + provenanceTag;
+		}
+		catch (JsonException exception)
+		{
+			throw new InvalidOperationException($"SQL Server image lock '{path}' is not valid JSON.", exception);
+		}
+	}
+
+	static string SqlLockString(JsonElement root, string path, string name)
+	{
+		if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty(name, out var property) || property.ValueKind != JsonValueKind.String)
+			throw new InvalidOperationException($"SQL Server image lock '{path}' must contain string property '{name}'.");
+
+		var value = property.GetString();
+		if (string.IsNullOrWhiteSpace(value))
+			throw new InvalidOperationException($"SQL Server image lock '{path}' property '{name}' is empty.");
+
+		return value;
+	}
+
+	static string FindSqlServerImageLock()
+	{
+		var relative = Path.Combine("eng", "mssql-server-image.lock.json");
+		foreach (var start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+		{
+			if (string.IsNullOrWhiteSpace(start))
+				continue;
+
+			for (var directory = new DirectoryInfo(start); directory is not null; directory = directory.Parent)
+			{
+				var candidate = Path.Combine(directory.FullName, relative);
+				if (File.Exists(candidate))
+					return candidate;
+			}
+		}
+
+		throw new FileNotFoundException("Could not find eng/mssql-server-image.lock.json by walking parent directories from the application base directory and the current directory.", relative);
 	}
 
 	readonly record struct Ports(int Sql, int Rabbit, int Blob, int Keycloak);

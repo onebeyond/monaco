@@ -216,7 +216,7 @@ public static class ReleaseCandidateRun
 		if (File.Exists(receiptPath))
 		{
 			if (!ReleaseCandidateEngine.TryReadReceipt(File.ReadAllText(receiptPath), out var parsed, out _))
-				return 0;
+				return 1;
 
 			receipt = parsed;
 		}

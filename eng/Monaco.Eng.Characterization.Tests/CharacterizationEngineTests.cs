@@ -381,6 +381,11 @@ public sealed class CharacterizationEngineTests
 		workflow.Should().NotContain("pull_request:");
 		workflow.Should().NotContain("schedule:");
 		workflow.Should().NotContain("\n  push:");
+		var onKeys = WorkflowOnKeys(workflow);
+		onKeys.Should().Equal("workflow_dispatch");
+		foreach (var key in new[] { "release", "workflow_run", "workflow_call", "push", "pull_request", "schedule" })
+			onKeys.Should().NotContain(key);
+
 		release.Should().NotContain("observability-characterization");
 	}
 
@@ -514,6 +519,62 @@ public sealed class CharacterizationEngineTests
 		var start = text.IndexOf('\n', marker) + 1;
 		var end = text.IndexOf("```", start, StringComparison.Ordinal);
 		return text[start..end].Trim();
+	}
+
+	static IReadOnlyList<string> WorkflowOnKeys(string yaml)
+	{
+		var lines = yaml.Split('\n');
+		var start = -1;
+		var onIndent = 0;
+		for (var index = 0; index < lines.Length; index++)
+		{
+			var line = lines[index].TrimEnd('\r', ' ', '\t');
+			if (line.Length == 0 || line.TrimStart().StartsWith('#'))
+				continue;
+
+			var indent = line.Length - line.TrimStart().Length;
+			var content = line.TrimStart();
+			if (indent != 0 || !content.StartsWith("on:", StringComparison.Ordinal))
+				continue;
+
+			start = index;
+			onIndent = indent;
+			if (content.Length > "on:".Length)
+				return [];
+
+			break;
+		}
+
+		if (start < 0)
+			return [];
+
+		var keys = new List<string>();
+		int? mapIndent = null;
+		for (var index = start + 1; index < lines.Length; index++)
+		{
+			var line = lines[index].TrimEnd('\r');
+			if (line.Trim().Length == 0 || line.TrimStart().StartsWith('#'))
+				continue;
+
+			var indent = line.Length - line.TrimStart().Length;
+			if (indent <= onIndent)
+				break;
+
+			mapIndent ??= indent;
+			if (indent != mapIndent)
+				continue;
+
+			var content = line.Trim();
+			var colon = content.IndexOf(':');
+			if (colon <= 0)
+				continue;
+
+			var key = content[..colon].Trim().Trim('\'', '"');
+			if (key.Length > 0)
+				keys.Add(key);
+		}
+
+		return keys;
 	}
 
 	static string FindRepoFile(string relative) =>

@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Text.Json;
 using Azure.Storage.Blobs;
 using Flurl;
 using Testcontainers.Azurite;
@@ -21,7 +22,7 @@ public sealed class InfrastructureFixture : IAsyncLifetime
 	private bool _dockerAvailable = true;
 	private string? _dockerFailure;
 
-	public MsSqlContainer SqlContainer { get; } = new MsSqlBuilder("mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04").Build();
+	public MsSqlContainer SqlContainer { get; } = new MsSqlBuilder(ReadSqlServerImage()).Build();
 
 	public RabbitMqContainer RabbitMqContainer { get; } =
 		new RabbitMqBuilder("rabbitmq:3.11").WithEnvironment("RABBITMQ_DEFAULT_VHOST", RabbitMqVHost)
@@ -113,6 +114,53 @@ public sealed class InfrastructureFixture : IAsyncLifetime
 
 	private KeycloakContainer RunningKeycloak() =>
 		KeycloakContainer ?? throw new InvalidOperationException("Keycloak has not been started.");
+
+	private static string ReadSqlServerImage()
+	{
+		var path = FindSqlServerImageLock();
+		try
+		{
+			using var document = JsonDocument.Parse(File.ReadAllText(path));
+			var repository = SqlLockString(document.RootElement, path, "repository");
+			var provenanceTag = SqlLockString(document.RootElement, path, "provenanceTag");
+			return repository + ":" + provenanceTag;
+		}
+		catch (JsonException exception)
+		{
+			throw new InvalidOperationException($"SQL Server image lock '{path}' is not valid JSON.", exception);
+		}
+	}
+
+	private static string SqlLockString(JsonElement root, string path, string name)
+	{
+		if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty(name, out var property) || property.ValueKind != JsonValueKind.String)
+			throw new InvalidOperationException($"SQL Server image lock '{path}' must contain string property '{name}'.");
+
+		var value = property.GetString();
+		if (string.IsNullOrWhiteSpace(value))
+			throw new InvalidOperationException($"SQL Server image lock '{path}' property '{name}' is empty.");
+
+		return value;
+	}
+
+	private static string FindSqlServerImageLock()
+	{
+		var relative = Path.Combine("eng", "mssql-server-image.lock.json");
+		foreach (var start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+		{
+			if (string.IsNullOrWhiteSpace(start))
+				continue;
+
+			for (var directory = new DirectoryInfo(start); directory is not null; directory = directory.Parent)
+			{
+				var candidate = Path.Combine(directory.FullName, relative);
+				if (File.Exists(candidate))
+					return candidate;
+			}
+		}
+
+		throw new FileNotFoundException("Could not find eng/mssql-server-image.lock.json by walking parent directories from the application base directory and the current directory.", relative);
+	}
 
 	private static string FindRealmExport()
 	{

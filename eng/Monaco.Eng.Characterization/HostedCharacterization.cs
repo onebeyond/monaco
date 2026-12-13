@@ -17,7 +17,7 @@ namespace Monaco.Eng.Characterization;
 
 static class HostedCharacterization
 {
-	const string SqlImage = "mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04";
+	static string SqlImage => CharacterizationEngine.SqlServerImage;
 	const string RabbitImage = "rabbitmq:3.11";
 	const string AzuriteImage = "mcr.microsoft.com/azure-storage/azurite:3.28.0";
 

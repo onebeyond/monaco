@@ -6,6 +6,8 @@ using Monaco.Eng.RuntimeShapeVerification.Fixtures;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
@@ -532,10 +534,22 @@ internal sealed class ShapeHostSet : IAsyncDisposable
 				set.ApiClient = new() { BaseAddress = new(set.ApiBaseAddress) };
 				await set._apiProcess.WaitForReadyAsync(new(new(set.ApiBaseAddress), "health"));
 
-				var gatewayUrl = $"http://127.0.0.1:{GetFreeTcpPort()}";
-				var gatewayConfig = new Dictionary<string, string?>(config, StringComparer.OrdinalIgnoreCase) { ["urls"] = gatewayUrl };
-				var gatewayDll = shape.BuiltDll("Common.ApiGateway");
-				set._hostDllPaths.Add(gatewayDll);
+				var gatewayReservation = LoopbackPortReservation.Reserve();
+				string gatewayUrl;
+				Dictionary<string, string?> gatewayConfig;
+				string gatewayDll;
+				try
+				{
+					gatewayUrl = $"http://127.0.0.1:{gatewayReservation.Port}";
+					gatewayConfig = new Dictionary<string, string?>(config, StringComparer.OrdinalIgnoreCase) { ["urls"] = gatewayUrl };
+					gatewayDll = shape.BuiltDll("Common.ApiGateway");
+					set._hostDllPaths.Add(gatewayDll);
+				}
+				finally
+				{
+					gatewayReservation.Dispose();
+				}
+
 				set._gatewayProcess = await ProcessHost.StartAsync(gatewayDll,
 																   shape.ProjectDir("Common.ApiGateway"),
 																   gatewayUrl,
@@ -549,12 +563,24 @@ internal sealed class ShapeHostSet : IAsyncDisposable
 			}
 			else if (shape.Options.Api)
 			{
-				set._apiListenUrl = $"http://127.0.0.1:{GetFreeTcpPort()}";
-				var apiDll = shape.BuiltDll("Api");
-				set._hostDllPaths.Add(apiDll);
+				var apiReservation = LoopbackPortReservation.Reserve();
+				string apiListenUrl;
+				string apiDll;
+				try
+				{
+					apiListenUrl = $"http://127.0.0.1:{apiReservation.Port}";
+					set._apiListenUrl = apiListenUrl;
+					apiDll = shape.BuiltDll("Api");
+					set._hostDllPaths.Add(apiDll);
+				}
+				finally
+				{
+					apiReservation.Dispose();
+				}
+
 				set._apiProcess = await ProcessHost.StartAsync(apiDll,
 															   shape.ProjectDir("Api"),
-															   set._apiListenUrl,
+															   apiListenUrl,
 															   config,
 															   environmentOverlay: OverlayFor(hostOverlay, RuntimeHostRole.Api),
 															   childEnvironment: childEnvironment);
@@ -688,19 +714,43 @@ internal sealed class ShapeHostSet : IAsyncDisposable
 		File.Copy(source, destination, overwrite: true);
 		return destination;
 	}
+}
 
-	internal static int GetFreeTcpPort()
+[ExcludeFromCodeCoverage]
+internal sealed class LoopbackPortReservation : IDisposable
+{
+	private readonly TcpListener _listener;
+	private int _disposed;
+
+	private LoopbackPortReservation(TcpListener listener, int port)
+	{
+		_listener = listener;
+		Port = port;
+	}
+
+	internal int Port { get; }
+
+	internal static LoopbackPortReservation Reserve()
 	{
 		while (true)
 		{
-			var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+			var listener = new TcpListener(IPAddress.Loopback, 0);
 			listener.Start();
-			var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
-			listener.Stop();
+			var port = ((IPEndPoint)listener.LocalEndpoint).Port;
 			// 4317 is the receiver-unavailable export port.
 			if (port != 4317)
-				return port;
+				return new LoopbackPortReservation(listener, port);
+
+			listener.Stop();
 		}
+	}
+
+	public void Dispose()
+	{
+		if (Interlocked.Exchange(ref _disposed, 1) != 0)
+			return;
+
+		_listener.Stop();
 	}
 }
 
@@ -1026,8 +1076,16 @@ internal static class OrphanHostKiller
 		}
 	}
 
-	private static IEnumerable<(int Pid, string CommandLine)> EnumerateProcessCommandLines()
+	internal static IEnumerable<(int Pid, string CommandLine)> EnumerateProcessCommandLines()
 	{
+		if (OperatingSystem.IsLinux())
+		{
+			foreach (var row in EnumerateLinuxProcessCommandLines())
+				yield return row;
+
+			yield break;
+		}
+
 		if (!OperatingSystem.IsWindows())
 			yield break;
 
@@ -1070,6 +1128,45 @@ internal static class OrphanHostKiller
 			}
 
 			process.WaitForExit(5_000);
+		}
+	}
+
+	private static IEnumerable<(int Pid, string CommandLine)> EnumerateLinuxProcessCommandLines()
+	{
+		string[] procDirectories;
+		try
+		{
+			procDirectories = Directory.GetDirectories("/proc");
+		}
+		catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+		{
+			yield break;
+		}
+
+		foreach (var procDirectory in procDirectories)
+		{
+			var name = Path.GetFileName(procDirectory);
+			if (!int.TryParse(name, out var pid) || pid == Environment.ProcessId)
+				continue;
+
+			string commandLine;
+			try
+			{
+				var bytes = File.ReadAllBytes(Path.Combine(procDirectory, "cmdline"));
+				if (bytes.Length == 0)
+					continue;
+
+				commandLine = Encoding.UTF8.GetString(bytes).Replace('\0', ' ').Trim();
+			}
+			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+			{
+				continue;
+			}
+
+			if (commandLine.Length == 0)
+				continue;
+
+			yield return (pid, commandLine);
 		}
 	}
 
